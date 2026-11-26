@@ -1054,6 +1054,214 @@ void av1_loop_restoration_filter_unit(
   }
 }
 
+static inline const uint8_t *const_real_ptr(int highbd, const uint8_t *d) {
+  return highbd ? (const uint8_t *)CONVERT_TO_SHORTPTR(d) : d;
+}
+
+void av1_lr_prepare_ru_stripes(const RestorationTileLimits *limits,
+                               const RestorationStripeBoundaries *rsb,
+                               int plane_w, int plane_h, int ss_y, int highbd,
+                               const uint8_t *data8, int stride,
+                               int optimized_lr,
+                               RestorationUnitStripeBuf *sbuf) {
+  const int unit_h = limits->v_end - limits->v_start;
+  const int unit_w = limits->h_end - limits->h_start;
+  const int pel_shift = highbd ? 1 : 0;
+  const int buf_stride = RESTORATION_STRIPE_BUF_STRIDE;
+  const int rsb_stride = rsb->stripe_boundary_stride;
+  const int rsb_x0_off = limits->h_start;
+  const int rsb_line_size = (unit_w + 2 * RESTORATION_EXTRA_HORZ) << pel_shift;
+  const int data_line_size = (unit_w + 2 * RESTORATION_BORDER) << pel_shift;
+  const int data_x0 = limits->h_start - RESTORATION_BORDER;
+
+  assert(sbuf->buf != NULL);
+  assert(unit_w > 0 && unit_w <= RESTORATION_UNITSIZE_MAX * 3 / 2);
+  assert(unit_h > 0 &&
+         unit_h <= RESTORATION_UNITSIZE_MAX * 3 / 2 + RESTORATION_UNIT_OFFSET);
+
+  sbuf->limits = *limits;
+  sbuf->num_stripes = 0;
+
+  const int full_stripe_height = RESTORATION_PROC_UNIT_SIZE >> ss_y;
+  const int runit_offset = RESTORATION_UNIT_OFFSET >> ss_y;
+
+  RestorationTileLimits remaining_stripes = *limits;
+  int i = 0;
+  int dst_row = 0;
+  while (i < unit_h) {
+    int copy_above, copy_below;
+    remaining_stripes.v_start = limits->v_start + i;
+
+    get_stripe_boundary_info(&remaining_stripes, plane_w, plane_h, ss_y,
+                             &copy_above, &copy_below);
+
+    const int frame_stripe =
+        (remaining_stripes.v_start + runit_offset) / full_stripe_height;
+    const int rsb_row = RESTORATION_CTX_VERT * frame_stripe;
+
+    const int nominal_stripe_height =
+        full_stripe_height - ((frame_stripe == 0) ? runit_offset : 0);
+    const int h = AOMMIN(nominal_stripe_height,
+                         remaining_stripes.v_end - remaining_stripes.v_start);
+
+    const int stripe_idx = sbuf->num_stripes;
+    assert(stripe_idx < RESTORATION_MAX_STRIPES_IN_RU);
+    const int stripe_top_row = dst_row + RESTORATION_STRIPE_BUF_VERT_PAD;
+    const int stripe_off =
+        stripe_top_row * buf_stride + RESTORATION_STRIPE_BUF_HORZ_PAD;
+    assert(stripe_top_row + h + RESTORATION_STRIPE_BUF_VERT_PAD <=
+           RESTORATION_STRIPE_BUF_MAX_ROWS);
+
+    sbuf->stripe_off[stripe_idx] = stripe_off;
+    sbuf->stripe_h[stripe_idx] = h;
+    sbuf->num_stripes = stripe_idx + 1;
+
+    uint8_t *const dst_tl = sbuf->buf + ((ptrdiff_t)stripe_off << pel_shift);
+    const ptrdiff_t dst_row_bytes = (ptrdiff_t)buf_stride << pel_shift;
+    const uint8_t *const data8_tl =
+        data8 + data_x0 + remaining_stripes.v_start * (ptrdiff_t)stride;
+
+    // 1. Copy interior stripe rows [0, h) with +/-RESTORATION_BORDER
+    //    horizontal margin from the read-only frame buffer.
+    for (int r = 0; r < h; ++r) {
+      const uint8_t *src_row =
+          const_real_ptr(highbd, data8_tl + r * (ptrdiff_t)stride);
+      uint8_t *dst_row_ptr =
+          dst_tl + r * dst_row_bytes - (RESTORATION_BORDER << pel_shift);
+      memcpy(dst_row_ptr, src_row, data_line_size);
+    }
+
+    // 2. Populate RESTORATION_BORDER rows above the stripe [-3, 0).
+    if (!copy_above) {
+      for (int r = -RESTORATION_BORDER; r < 0; ++r) {
+        const uint8_t *src_row =
+            const_real_ptr(highbd, data8_tl + r * (ptrdiff_t)stride);
+        uint8_t *dst_row_ptr =
+            dst_tl + r * dst_row_bytes - (RESTORATION_BORDER << pel_shift);
+        memcpy(dst_row_ptr, src_row, data_line_size);
+      }
+    } else if (!optimized_lr) {
+      for (int r = -RESTORATION_BORDER; r < 0; ++r) {
+        const int buf_row = rsb_row + AOMMAX(r + RESTORATION_CTX_VERT, 0);
+        const int buf_off = rsb_x0_off + buf_row * rsb_stride;
+        const uint8_t *src_row =
+            rsb->stripe_boundary_above + ((ptrdiff_t)buf_off << pel_shift);
+        uint8_t *dst_row_ptr =
+            dst_tl + r * dst_row_bytes - (RESTORATION_EXTRA_HORZ << pel_shift);
+        memcpy(dst_row_ptr, src_row, rsb_line_size);
+      }
+    } else {
+      for (int r = -RESTORATION_BORDER + 1; r < 0; ++r) {
+        const uint8_t *src_row =
+            const_real_ptr(highbd, data8_tl + r * (ptrdiff_t)stride);
+        uint8_t *dst_row_ptr =
+            dst_tl + r * dst_row_bytes - (RESTORATION_BORDER << pel_shift);
+        memcpy(dst_row_ptr, src_row, data_line_size);
+      }
+      memcpy(dst_tl - RESTORATION_BORDER * dst_row_bytes -
+                 (RESTORATION_BORDER << pel_shift),
+             dst_tl - (RESTORATION_BORDER - 1) * dst_row_bytes -
+                 (RESTORATION_BORDER << pel_shift),
+             data_line_size);
+    }
+
+    // 3. Populate RESTORATION_BORDER rows below the stripe [h, h + 3).
+    if (!copy_below) {
+      for (int k = 0; k < RESTORATION_BORDER; ++k) {
+        const uint8_t *src_row =
+            const_real_ptr(highbd, data8_tl + (h + k) * (ptrdiff_t)stride);
+        uint8_t *dst_row_ptr = dst_tl + (h + k) * dst_row_bytes -
+                               (RESTORATION_BORDER << pel_shift);
+        memcpy(dst_row_ptr, src_row, data_line_size);
+      }
+    } else if (!optimized_lr) {
+      for (int k = 0; k < RESTORATION_BORDER; ++k) {
+        const int buf_row = rsb_row + AOMMIN(k, RESTORATION_CTX_VERT - 1);
+        const int buf_off = rsb_x0_off + buf_row * rsb_stride;
+        const uint8_t *src_row =
+            rsb->stripe_boundary_below + ((ptrdiff_t)buf_off << pel_shift);
+        uint8_t *dst_row_ptr = dst_tl + (h + k) * dst_row_bytes -
+                               (RESTORATION_EXTRA_HORZ << pel_shift);
+        memcpy(dst_row_ptr, src_row, rsb_line_size);
+      }
+    } else {
+      for (int k = 0; k < RESTORATION_BORDER - 1; ++k) {
+        const uint8_t *src_row =
+            const_real_ptr(highbd, data8_tl + (h + k) * (ptrdiff_t)stride);
+        uint8_t *dst_row_ptr = dst_tl + (h + k) * dst_row_bytes -
+                               (RESTORATION_BORDER << pel_shift);
+        memcpy(dst_row_ptr, src_row, data_line_size);
+      }
+      memcpy(dst_tl + (h + RESTORATION_BORDER - 1) * dst_row_bytes -
+                 (RESTORATION_BORDER << pel_shift),
+             dst_tl + (h + RESTORATION_BORDER - 2) * dst_row_bytes -
+                 (RESTORATION_BORDER << pel_shift),
+             data_line_size);
+    }
+
+    dst_row = stripe_top_row + h + RESTORATION_STRIPE_BUF_VERT_PAD;
+    i += h;
+  }
+  assert(sbuf->num_stripes > 0);
+}
+
+void av1_loop_restoration_filter_unit_from_stripes(
+    const RestorationTileLimits *limits, const RestorationUnitInfo *rui,
+    const RestorationUnitStripeBuf *sbuf, int ss_x, int highbd, int bit_depth,
+    uint8_t *dst8, int dst_stride, int32_t *tmpbuf,
+    struct aom_internal_error_info *error_info) {
+  const RestorationType unit_rtype = rui->restoration_type;
+  const int unit_h = limits->v_end - limits->v_start;
+  const int unit_w = limits->h_end - limits->h_start;
+  (void)unit_h;
+
+  assert(sbuf->num_stripes > 0);
+  assert(sbuf->limits.h_start == limits->h_start &&
+         sbuf->limits.h_end == limits->h_end &&
+         sbuf->limits.v_start == limits->v_start &&
+         sbuf->limits.v_end == limits->v_end);
+
+  uint8_t *dst8_tl =
+      dst8 + limits->v_start * (ptrdiff_t)dst_stride + limits->h_start;
+  const int buf_stride = RESTORATION_STRIPE_BUF_STRIDE;
+
+  if (unit_rtype == RESTORE_NONE) {
+    int i = 0;
+    for (int s = 0; s < sbuf->num_stripes; ++s) {
+      const int h = sbuf->stripe_h[s];
+      const uint8_t *src_stripe =
+          highbd
+              ? CONVERT_TO_BYTEPTR((const uint16_t *)(const void *)sbuf->buf +
+                                   sbuf->stripe_off[s])
+              : (sbuf->buf + sbuf->stripe_off[s]);
+      copy_rest_unit(unit_w, h, src_stripe, buf_stride,
+                     dst8_tl + i * (ptrdiff_t)dst_stride, dst_stride, highbd);
+      i += h;
+    }
+    assert(i == unit_h);
+    return;
+  }
+
+  const int filter_idx = 2 * highbd + (unit_rtype == RESTORE_SGRPROJ);
+  assert(filter_idx < NUM_STRIPE_FILTERS);
+  const stripe_filter_fun stripe_filter = stripe_filters[filter_idx];
+  const int procunit_width = RESTORATION_PROC_UNIT_SIZE >> ss_x;
+
+  int i = 0;
+  for (int s = 0; s < sbuf->num_stripes; ++s) {
+    const int h = sbuf->stripe_h[s];
+    const uint8_t *src_stripe =
+        highbd ? CONVERT_TO_BYTEPTR((const uint16_t *)(const void *)sbuf->buf +
+                                    sbuf->stripe_off[s])
+               : (sbuf->buf + sbuf->stripe_off[s]);
+    stripe_filter(rui, unit_w, h, procunit_width, src_stripe, buf_stride,
+                  dst8_tl + i * (ptrdiff_t)dst_stride, dst_stride, tmpbuf,
+                  bit_depth, error_info);
+    i += h;
+  }
+  assert(i == unit_h);
+}
+
 static void filter_frame_on_unit(const RestorationTileLimits *limits,
                                  int rest_unit_idx, void *priv, int32_t *tmpbuf,
                                  RestorationLineBuffers *rlbs,

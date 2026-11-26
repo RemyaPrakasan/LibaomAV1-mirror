@@ -425,6 +425,8 @@ static inline void dealloc_compressor_data(AV1_COMP *cpi) {
   }
   aom_free(cpi->pick_lr_ctxt.dgd_avg);
   cpi->pick_lr_ctxt.dgd_avg = NULL;
+  aom_free(cpi->pick_lr_ctxt.stripe_buf);
+  cpi->pick_lr_ctxt.stripe_buf = NULL;
 
   aom_free_frame_buffer(&cpi->trial_frame_rst);
   aom_free_frame_buffer(&cpi->scaled_source);
