@@ -126,14 +126,6 @@ typedef struct {
   const uint8_t *src_buffer;
   int src_stride;
 
-  // SSE values for each restoration mode for the current RU
-  // These are saved by each search function for use in search_switchable()
-  int64_t sse[RESTORE_SWITCHABLE_TYPES];
-
-  // This flag will be set based on the speed feature
-  // 'prune_sgr_based_on_wiener'. 0 implies no pruning and 1 implies pruning.
-  uint8_t skip_sgr_eval;
-
   // Total rate and distortion so far for each restoration type
   // These are initialised by reset_rsc in search_rest_type
   int64_t total_sse[RESTORE_TYPES];
@@ -896,26 +888,22 @@ static int count_sgrproj_bits(SgrprojInfo *sgrproj_info,
   return bits;
 }
 
-static inline void search_sgrproj(const RestorationTileLimits *limits,
-                                  int rest_unit_idx, void *priv,
-                                  int32_t *tmpbuf, RestorationLineBuffers *rlbs,
-                                  struct aom_internal_error_info *error_info) {
-  (void)rlbs;
-  RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
+// Pure pixel-domain self-guided restoration filter search for a single
+// restoration unit. Populates rusi->sgrproj and rusi->sse[RESTORE_SGRPROJ]
+// (or INT64_MAX if pruned by rusi->skip_sgr_eval). Does not depend on or
+// modify delta-coding reference parameters.
+static inline void search_sgrproj_pixel_ru(
+    const RestSearchCtxt *rsc, const RestorationTileLimits *limits,
+    int rest_unit_idx, int32_t *tmpbuf,
+    struct aom_internal_error_info *error_info) {
   RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
-
-  const MACROBLOCK *const x = rsc->x;
   const AV1_COMMON *const cm = rsc->cm;
   const int highbd = cm->seq_params->use_highbitdepth;
   const int bit_depth = cm->seq_params->bit_depth;
 
-  const int64_t bits_none = x->mode_costs.sgrproj_restore_cost[0];
-  // Prune evaluation of RESTORE_SGRPROJ if 'skip_sgr_eval' is set
-  if (rsc->skip_sgr_eval) {
-    rsc->total_bits[RESTORE_SGRPROJ] += bits_none;
-    rsc->total_sse[RESTORE_SGRPROJ] += rsc->sse[RESTORE_NONE];
-    rusi->best_rtype[RESTORE_SGRPROJ - 1] = RESTORE_NONE;
-    rsc->sse[RESTORE_SGRPROJ] = INT64_MAX;
+  // Prune evaluation of RESTORE_SGRPROJ if 'skip_sgr_eval' is set.
+  if (rusi->skip_sgr_eval) {
+    rusi->sse[RESTORE_SGRPROJ] = INT64_MAX;
     return;
   }
 
@@ -940,16 +928,33 @@ static inline void search_sgrproj(const RestorationTileLimits *limits,
   rui.restoration_type = RESTORE_SGRPROJ;
   rui.sgrproj_info = rusi->sgrproj;
 
-  rsc->sse[RESTORE_SGRPROJ] = try_restoration_unit(rsc, limits, &rui);
+  rusi->sse[RESTORE_SGRPROJ] = try_restoration_unit(rsc, limits, &rui);
+}
+
+// Sequential RD costing and delta-coding reference update for self-guided
+// restoration on a single restoration unit (must run in tile encoding order).
+static inline void eval_sgrproj_rd_ru(RestSearchCtxt *rsc, int rest_unit_idx) {
+  RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
+  const MACROBLOCK *const x = rsc->x;
+  const int bit_depth = rsc->cm->seq_params->bit_depth;
+  const int64_t bits_none = x->mode_costs.sgrproj_restore_cost[0];
+
+  if (rusi->skip_sgr_eval) {
+    rsc->total_bits[RESTORE_SGRPROJ] += bits_none;
+    rsc->total_sse[RESTORE_SGRPROJ] += rusi->sse[RESTORE_NONE];
+    rusi->best_rtype[RESTORE_SGRPROJ - 1] = RESTORE_NONE;
+    rusi->sse[RESTORE_SGRPROJ] = INT64_MAX;
+    return;
+  }
 
   const int64_t bits_sgr =
       x->mode_costs.sgrproj_restore_cost[1] +
       (count_sgrproj_bits(&rusi->sgrproj, &rsc->ref_sgrproj)
        << AV1_PROB_COST_SHIFT);
   double cost_none = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      x->rdmult, bits_none >> 4, rsc->sse[RESTORE_NONE], bit_depth);
+      x->rdmult, bits_none >> 4, rusi->sse[RESTORE_NONE], bit_depth);
   double cost_sgr = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      x->rdmult, bits_sgr >> 4, rsc->sse[RESTORE_SGRPROJ], bit_depth);
+      x->rdmult, bits_sgr >> 4, rusi->sse[RESTORE_SGRPROJ], bit_depth);
   if (rusi->sgrproj.ep < 10)
     cost_sgr *=
         (1 + DUAL_SGR_PENALTY_MULT * rsc->lpf_sf->dual_sgr_penalty_level);
@@ -964,7 +969,7 @@ static inline void search_sgrproj(const RestorationTileLimits *limits,
       rsc->ref_sgrproj;
 #endif  // DEBUG_LR_COSTING
 
-  rsc->total_sse[RESTORE_SGRPROJ] += rsc->sse[rtype];
+  rsc->total_sse[RESTORE_SGRPROJ] += rusi->sse[rtype];
   rsc->total_bits[RESTORE_SGRPROJ] +=
       (cost_sgr < cost_none) ? bits_sgr : bits_none;
   if (cost_sgr < cost_none) rsc->ref_sgrproj = rusi->sgrproj;
@@ -1605,20 +1610,16 @@ static int64_t finer_search_wiener(const RestSearchCtxt *rsc,
   return err;
 }
 
-static inline void search_wiener(const RestorationTileLimits *limits,
-                                 int rest_unit_idx, void *priv, int32_t *tmpbuf,
-                                 RestorationLineBuffers *rlbs,
-                                 struct aom_internal_error_info *error_info) {
-  (void)tmpbuf;
-  (void)rlbs;
-  (void)error_info;
-  RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
+// Pure pixel-domain Wiener filter search for a single restoration unit.
+// Populates rusi->wiener and rusi->sse[RESTORE_WIENER] (or INT64_MAX if
+// pruned by source variance or rejected by filter score). Does not depend on
+// or modify delta-coding reference parameters.
+static inline void search_wiener_pixel_ru(const RestSearchCtxt *rsc,
+                                          const RestorationTileLimits *limits,
+                                          int rest_unit_idx) {
   RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
 
-  const MACROBLOCK *const x = rsc->x;
-  const int64_t bits_none = x->mode_costs.wiener_restore_cost[0];
-
-  // Skip Wiener search for low variance contents
+  // Skip Wiener search for low variance contents.
   if (rsc->lpf_sf->prune_wiener_based_on_src_var) {
     const int scale[3] = { 0, 1, 2 };
     // Obtain the normalized Qscale
@@ -1633,13 +1634,9 @@ static inline void search_wiener(const RestorationTileLimits *limits,
         var_restoration_unit(limits, rsc->src, rsc->plane, highbd);
     // Do not perform Wiener search if source variance is lower than threshold
     // or if the reconstruction error is zero
-    int prune_wiener = (src_var < thresh) || (rsc->sse[RESTORE_NONE] == 0);
+    int prune_wiener = (src_var < thresh) || (rusi->sse[RESTORE_NONE] == 0);
     if (prune_wiener) {
-      rsc->total_bits[RESTORE_WIENER] += bits_none;
-      rsc->total_sse[RESTORE_WIENER] += rsc->sse[RESTORE_NONE];
-      rusi->best_rtype[RESTORE_WIENER - 1] = RESTORE_NONE;
-      rsc->sse[RESTORE_WIENER] = INT64_MAX;
-      if (rsc->lpf_sf->prune_sgr_based_on_wiener == 2) rsc->skip_sgr_eval = 1;
+      rusi->sse[RESTORE_WIENER] = INT64_MAX;
       return;
     }
   }
@@ -1696,15 +1693,11 @@ static inline void search_wiener(const RestorationTileLimits *limits,
   // reduction in the function, the filter is reverted back to identity
   if (compute_score(reduced_wiener_win, M, H, rui.wiener_info.vfilter,
                     rui.wiener_info.hfilter) > 0) {
-    rsc->total_bits[RESTORE_WIENER] += bits_none;
-    rsc->total_sse[RESTORE_WIENER] += rsc->sse[RESTORE_NONE];
-    rusi->best_rtype[RESTORE_WIENER - 1] = RESTORE_NONE;
-    rsc->sse[RESTORE_WIENER] = INT64_MAX;
-    if (rsc->lpf_sf->prune_sgr_based_on_wiener == 2) rsc->skip_sgr_eval = 1;
+    rusi->sse[RESTORE_WIENER] = INT64_MAX;
     return;
   }
 
-  rsc->sse[RESTORE_WIENER] =
+  rusi->sse[RESTORE_WIENER] =
       finer_search_wiener(rsc, limits, &rui, reduced_wiener_win);
   rusi->wiener = rui.wiener_info;
 
@@ -1714,6 +1707,26 @@ static inline void search_wiener(const RestorationTileLimits *limits,
     assert(rui.wiener_info.hfilter[0] == 0 &&
            rui.wiener_info.hfilter[WIENER_WIN - 1] == 0);
   }
+}
+
+// Sequential RD costing and delta-coding reference update for Wiener
+// restoration on a single restoration unit (must run in tile encoding order).
+// Also sets rusi->skip_sgr_eval when 'prune_sgr_based_on_wiener' is enabled.
+static inline void eval_wiener_rd_ru(RestSearchCtxt *rsc, int rest_unit_idx) {
+  RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
+  const MACROBLOCK *const x = rsc->x;
+  const int64_t bits_none = x->mode_costs.wiener_restore_cost[0];
+
+  if (rusi->sse[RESTORE_WIENER] == INT64_MAX) {
+    rsc->total_bits[RESTORE_WIENER] += bits_none;
+    rsc->total_sse[RESTORE_WIENER] += rusi->sse[RESTORE_NONE];
+    rusi->best_rtype[RESTORE_WIENER - 1] = RESTORE_NONE;
+    if (rsc->lpf_sf->prune_sgr_based_on_wiener == 2) rusi->skip_sgr_eval = 1;
+    return;
+  }
+
+  const int wiener_win =
+      (rsc->plane == AOM_PLANE_Y) ? WIENER_WIN : WIENER_WIN_CHROMA;
 
   const int64_t bits_wiener =
       x->mode_costs.wiener_restore_cost[1] +
@@ -1721,10 +1734,10 @@ static inline void search_wiener(const RestorationTileLimits *limits,
        << AV1_PROB_COST_SHIFT);
 
   double cost_none = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      x->rdmult, bits_none >> 4, rsc->sse[RESTORE_NONE],
+      x->rdmult, bits_none >> 4, rusi->sse[RESTORE_NONE],
       rsc->cm->seq_params->bit_depth);
   double cost_wiener = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-      x->rdmult, bits_wiener >> 4, rsc->sse[RESTORE_WIENER],
+      x->rdmult, bits_wiener >> 4, rusi->sse[RESTORE_WIENER],
       rsc->cm->seq_params->bit_depth);
 
   RestorationType rtype =
@@ -1734,9 +1747,9 @@ static inline void search_wiener(const RestorationTileLimits *limits,
   // Set 'skip_sgr_eval' based on rdcost ratio of RESTORE_WIENER and
   // RESTORE_NONE or based on best_rtype
   if (rsc->lpf_sf->prune_sgr_based_on_wiener == 1) {
-    rsc->skip_sgr_eval = cost_wiener > (1.01 * cost_none);
+    rusi->skip_sgr_eval = cost_wiener > (1.01 * cost_none);
   } else if (rsc->lpf_sf->prune_sgr_based_on_wiener == 2) {
-    rsc->skip_sgr_eval = rusi->best_rtype[RESTORE_WIENER - 1] == RESTORE_NONE;
+    rusi->skip_sgr_eval = rusi->best_rtype[RESTORE_WIENER - 1] == RESTORE_NONE;
   }
 
 #if DEBUG_LR_COSTING
@@ -1745,39 +1758,26 @@ static inline void search_wiener(const RestorationTileLimits *limits,
       rsc->ref_wiener;
 #endif  // DEBUG_LR_COSTING
 
-  rsc->total_sse[RESTORE_WIENER] += rsc->sse[rtype];
+  rsc->total_sse[RESTORE_WIENER] += rusi->sse[rtype];
   rsc->total_bits[RESTORE_WIENER] +=
       (cost_wiener < cost_none) ? bits_wiener : bits_none;
   if (cost_wiener < cost_none) rsc->ref_wiener = rusi->wiener;
 }
 
-static inline void search_norestore(
-    const RestorationTileLimits *limits, int rest_unit_idx, void *priv,
-    int32_t *tmpbuf, RestorationLineBuffers *rlbs,
-    struct aom_internal_error_info *error_info) {
-  (void)rest_unit_idx;
-  (void)tmpbuf;
-  (void)rlbs;
-  (void)error_info;
-
-  RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
-
+// Pure pixel-domain SSE computation for RESTORE_NONE on a single RU.
+static inline void search_norestore_ru(const RestSearchCtxt *rsc,
+                                       const RestorationTileLimits *limits,
+                                       int rest_unit_idx) {
+  RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
   const int highbd = rsc->cm->seq_params->use_highbitdepth;
-  rsc->sse[RESTORE_NONE] = sse_restoration_unit(
+  rusi->sse[RESTORE_NONE] = sse_restoration_unit(
       limits, rsc->src, &rsc->cm->cur_frame->buf, rsc->plane, highbd);
-
-  rsc->total_sse[RESTORE_NONE] += rsc->sse[RESTORE_NONE];
 }
 
-static inline void search_switchable(
-    const RestorationTileLimits *limits, int rest_unit_idx, void *priv,
-    int32_t *tmpbuf, RestorationLineBuffers *rlbs,
-    struct aom_internal_error_info *error_info) {
-  (void)limits;
-  (void)tmpbuf;
-  (void)rlbs;
-  (void)error_info;
-  RestSearchCtxt *rsc = (RestSearchCtxt *)priv;
+// Sequential RD costing and delta-coding reference update for switchable
+// restoration on a single restoration unit (must run in tile encoding order).
+static inline void eval_switchable_rd_ru(RestSearchCtxt *rsc,
+                                         int rest_unit_idx) {
   RestUnitSearchInfo *rusi = &rsc->rusi[rest_unit_idx];
 
   const MACROBLOCK *const x = rsc->x;
@@ -1802,10 +1802,10 @@ static inline void search_switchable(
     // Therefore we prune based on SSE, rather than on whether or not the
     // previous search function selected this mode.
     if (r > RESTORE_NONE) {
-      if (rsc->sse[r] > rsc->sse[RESTORE_NONE]) continue;
+      if (rusi->sse[r] > rusi->sse[RESTORE_NONE]) continue;
     }
 
-    const int64_t sse = rsc->sse[r];
+    const int64_t sse = rusi->sse[r];
     int64_t coeff_pcost = 0;
     switch (r) {
       case RESTORE_NONE: coeff_pcost = 0; break;
@@ -1846,7 +1846,7 @@ static inline void search_switchable(
       rsc->switchable_ref_sgrproj;
 #endif  // DEBUG_LR_COSTING
 
-  rsc->total_sse[RESTORE_SWITCHABLE] += rsc->sse[best_rtype];
+  rsc->total_sse[RESTORE_SWITCHABLE] += rusi->sse[best_rtype];
   rsc->total_bits[RESTORE_SWITCHABLE] += best_bits;
   if (best_rtype == RESTORE_WIENER) rsc->switchable_ref_wiener = rusi->wiener;
   if (best_rtype == RESTORE_SGRPROJ)
@@ -1864,29 +1864,46 @@ static inline void copy_unit_info(RestorationType frame_rtype,
     rui->sgrproj_info = rusi->sgrproj;
 }
 
-static void restoration_search(AV1_COMMON *cm, int plane, RestSearchCtxt *rsc,
-                               bool *disable_lr_filter) {
+// Compute pixel limits for restoration unit (rrow, rcol) in a plane.
+static inline void get_rest_unit_limits(int rrow, int rcol, int ru_size,
+                                        int plane_w, int plane_h, int ss_y,
+                                        RestorationTileLimits *limits) {
+  const int ext_size = ru_size * 3 / 2;
+
+  const int y0 = rrow * ru_size;
+  const int remaining_h = plane_h - y0;
+  const int h = (remaining_h < ext_size) ? remaining_h : ru_size;
+  limits->v_start = y0;
+  limits->v_end = y0 + h;
+  assert(limits->v_end <= plane_h);
+  // Offset upwards to align with the restoration processing stripe
+  const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
+  limits->v_start = AOMMAX(0, limits->v_start - voffset);
+  if (limits->v_end < plane_h) limits->v_end -= voffset;
+
+  const int x0 = rcol * ru_size;
+  const int remaining_w = plane_w - x0;
+  const int w = (remaining_w < ext_size) ? remaining_w : ru_size;
+  limits->h_start = x0;
+  limits->h_end = x0 + w;
+  assert(limits->h_end <= plane_w);
+}
+
+// Perform sequential RD evaluation across all restoration units in a plane in
+// exact tile -> superblock -> RU encoding order so delta-coding reference
+// parameters match bitstream packing bit-for-bit.
+static void eval_restoration_rd_plane(const AV1_COMMON *cm, int plane,
+                                      RestSearchCtxt *rsc,
+                                      const bool *disable_lr_filter,
+                                      bool eval_wiener,
+                                      bool eval_sgr_switchable) {
   const BLOCK_SIZE sb_size = cm->seq_params->sb_size;
   const int mib_size_log2 = cm->seq_params->mib_size_log2;
   const CommonTileParams *tiles = &cm->tiles;
-  const int is_uv = plane > 0;
-  const int ss_y = is_uv && cm->seq_params->subsampling_y;
-  RestorationInfo *rsi = &cm->rst_info[plane];
-  const int ru_size = rsi->restoration_unit_size;
-  const int ext_size = ru_size * 3 / 2;
-
-  int plane_w, plane_h;
-  av1_get_upsampled_plane_size(cm, is_uv, &plane_w, &plane_h);
-
-  static const rest_unit_visitor_t funs[RESTORE_TYPES] = {
-    search_norestore, search_wiener, search_sgrproj, search_switchable
-  };
-
+  const RestorationInfo *rsi = &cm->rst_info[plane];
   const int plane_num_units = rsi->num_rest_units;
   const RestorationType num_rtypes =
       (plane_num_units > 1) ? RESTORE_TYPES : RESTORE_SWITCHABLE_TYPES;
-
-  reset_rsc(rsc);
 
   // Iterate over restoration units in encoding order, so that each RU gets
   // the correct reference parameters when we cost it up. This is effectively
@@ -1895,64 +1912,129 @@ static void restoration_search(AV1_COMMON *cm, int plane, RestSearchCtxt *rsc,
   //   * Each superblock within that tile, in raster order
   //     * Each LR unit which is coded within that superblock, in raster order
   for (int tile_row = 0; tile_row < tiles->rows; tile_row++) {
-    int sb_row_start = tiles->row_start_sb[tile_row];
-    int sb_row_end = tiles->row_start_sb[tile_row + 1];
+    const int sb_row_start = tiles->row_start_sb[tile_row];
+    const int sb_row_end = tiles->row_start_sb[tile_row + 1];
     for (int tile_col = 0; tile_col < tiles->cols; tile_col++) {
-      int sb_col_start = tiles->col_start_sb[tile_col];
-      int sb_col_end = tiles->col_start_sb[tile_col + 1];
+      const int sb_col_start = tiles->col_start_sb[tile_col];
+      const int sb_col_end = tiles->col_start_sb[tile_col + 1];
 
       // Reset reference parameters for delta-coding at the start of each tile
       rsc_on_tile(rsc);
 
       for (int sb_row = sb_row_start; sb_row < sb_row_end; sb_row++) {
-        int mi_row = sb_row << mib_size_log2;
+        const int mi_row = sb_row << mib_size_log2;
         for (int sb_col = sb_col_start; sb_col < sb_col_end; sb_col++) {
-          int mi_col = sb_col << mib_size_log2;
+          const int mi_col = sb_col << mib_size_log2;
 
           int rcol0, rcol1, rrow0, rrow1;
-          int has_lr_info = av1_loop_restoration_corners_in_sb(
+          const int has_lr_info = av1_loop_restoration_corners_in_sb(
               cm, plane, mi_row, mi_col, sb_size, &rcol0, &rcol1, &rrow0,
               &rrow1);
 
           if (!has_lr_info) continue;
 
-          RestorationTileLimits limits;
           for (int rrow = rrow0; rrow < rrow1; rrow++) {
-            int y0 = rrow * ru_size;
-            int remaining_h = plane_h - y0;
-            int h = (remaining_h < ext_size) ? remaining_h : ru_size;
-
-            limits.v_start = y0;
-            limits.v_end = y0 + h;
-            assert(limits.v_end <= plane_h);
-            // Offset upwards to align with the restoration processing stripe
-            const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
-            limits.v_start = AOMMAX(0, limits.v_start - voffset);
-            if (limits.v_end < plane_h) limits.v_end -= voffset;
-
             for (int rcol = rcol0; rcol < rcol1; rcol++) {
-              int x0 = rcol * ru_size;
-              int remaining_w = plane_w - x0;
-              int w = (remaining_w < ext_size) ? remaining_w : ru_size;
-
-              limits.h_start = x0;
-              limits.h_end = x0 + w;
-              assert(limits.h_end <= plane_w);
-
               const int unit_idx = rrow * rsi->horz_units + rcol;
-
-              rsc->skip_sgr_eval = 0;
-              for (RestorationType r = RESTORE_NONE; r < num_rtypes; r++) {
-                if (disable_lr_filter[r]) continue;
-
-                funs[r](&limits, unit_idx, rsc, rsc->cm->rst_tmpbuf, NULL,
-                        cm->error);
+              if (eval_wiener) {
+                if (!disable_lr_filter[RESTORE_NONE]) {
+                  rsc->total_sse[RESTORE_NONE] +=
+                      rsc->rusi[unit_idx].sse[RESTORE_NONE];
+                }
+                if (!disable_lr_filter[RESTORE_WIENER]) {
+                  eval_wiener_rd_ru(rsc, unit_idx);
+                }
+              }
+              if (eval_sgr_switchable) {
+                if (!disable_lr_filter[RESTORE_SGRPROJ]) {
+                  eval_sgrproj_rd_ru(rsc, unit_idx);
+                }
+                if (RESTORE_SWITCHABLE < num_rtypes &&
+                    !disable_lr_filter[RESTORE_SWITCHABLE]) {
+                  eval_switchable_rd_ru(rsc, unit_idx);
+                }
               }
             }
           }
         }
       }
     }
+  }
+}
+
+static void restoration_search(AV1_COMMON *cm, int plane, RestSearchCtxt *rsc,
+                               const bool *disable_lr_filter) {
+  const int is_uv = plane > 0;
+  const int ss_y = is_uv && cm->seq_params->subsampling_y;
+  const RestorationInfo *rsi = &cm->rst_info[plane];
+  const int ru_size = rsi->restoration_unit_size;
+
+  int plane_w, plane_h;
+  av1_get_upsampled_plane_size(cm, is_uv, &plane_w, &plane_h);
+
+  reset_rsc(rsc);
+
+  // When both Wiener and SGR are enabled and 'prune_sgr_based_on_wiener' is
+  // active, SGR skipping depends on Wiener's RD cost (which uses tile-level
+  // delta-coding refs). Split into two decoupled pixel-search phases separated
+  // by the lightweight sequential Wiener RD pass. Otherwise, run all pixel
+  // searches in a single pass followed by one sequential RD pass.
+  const bool need_two_phase = !disable_lr_filter[RESTORE_WIENER] &&
+                              !disable_lr_filter[RESTORE_SGRPROJ] &&
+                              (rsc->lpf_sf->prune_sgr_based_on_wiener > 0);
+
+  for (int rrow = 0; rrow < rsi->vert_units; rrow++) {
+    for (int rcol = 0; rcol < rsi->horz_units; rcol++) {
+      RestorationTileLimits limits;
+      get_rest_unit_limits(rrow, rcol, ru_size, plane_w, plane_h, ss_y,
+                           &limits);
+      const int unit_idx = rrow * rsi->horz_units + rcol;
+      RestUnitSearchInfo *rusi = &rsc->rusi[unit_idx];
+      rusi->skip_sgr_eval = 0;
+      rusi->sse[RESTORE_WIENER] = INT64_MAX;
+      rusi->sse[RESTORE_SGRPROJ] = INT64_MAX;
+
+      if (!disable_lr_filter[RESTORE_NONE]) {
+        search_norestore_ru(rsc, &limits, unit_idx);
+      }
+      if (!disable_lr_filter[RESTORE_WIENER]) {
+        search_wiener_pixel_ru(rsc, &limits, unit_idx);
+      }
+      if (!need_two_phase && !disable_lr_filter[RESTORE_SGRPROJ]) {
+        search_sgrproj_pixel_ru(rsc, &limits, unit_idx, rsc->cm->rst_tmpbuf,
+                                cm->error);
+      }
+    }
+  }
+
+  if (!need_two_phase) {
+    eval_restoration_rd_plane(cm, plane, rsc, disable_lr_filter,
+                              /*eval_wiener=*/true,
+                              /*eval_sgr_switchable=*/true);
+  } else {
+    // Phase 1 RD evaluation: costs Wiener in encoding order and sets exact
+    // skip_sgr_eval per RU.
+    eval_restoration_rd_plane(cm, plane, rsc, disable_lr_filter,
+                              /*eval_wiener=*/true,
+                              /*eval_sgr_switchable=*/false);
+
+    // Phase 2 pixel search: evaluate SGR only on non-pruned RUs.
+    for (int rrow = 0; rrow < rsi->vert_units; rrow++) {
+      for (int rcol = 0; rcol < rsi->horz_units; rcol++) {
+        const int unit_idx = rrow * rsi->horz_units + rcol;
+        if (rsc->rusi[unit_idx].skip_sgr_eval) continue;
+        RestorationTileLimits limits;
+        get_rest_unit_limits(rrow, rcol, ru_size, plane_w, plane_h, ss_y,
+                             &limits);
+        search_sgrproj_pixel_ru(rsc, &limits, unit_idx, rsc->cm->rst_tmpbuf,
+                                cm->error);
+      }
+    }
+
+    // Phase 2 RD evaluation: costs SGR and Switchable in encoding order.
+    eval_restoration_rd_plane(cm, plane, rsc, disable_lr_filter,
+                              /*eval_wiener=*/false,
+                              /*eval_sgr_switchable=*/true);
   }
 }
 

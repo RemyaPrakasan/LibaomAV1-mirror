@@ -1699,6 +1699,19 @@ typedef struct {
    * WIENER, SGRPROJ, SWITCHABLE.
    */
   RestorationType best_rtype[RESTORE_TYPES - 1];
+
+  /*!
+   * Per-unit SSE values for RESTORE_NONE, RESTORE_WIENER, and RESTORE_SGRPROJ
+   * computed during pixel-domain search. Set to INT64_MAX if the filter was
+   * pruned, skipped, or failed the filter score check.
+   */
+  int64_t sse[RESTORE_SWITCHABLE_TYPES];
+
+  /*!
+   * Flag set during Wiener RD evaluation based on the speed feature
+   * 'prune_sgr_based_on_wiener'. 0 implies evaluate SGR, 1 implies prune SGR.
+   */
+  uint8_t skip_sgr_eval;
 } RestUnitSearchInfo;
 
 /*!
