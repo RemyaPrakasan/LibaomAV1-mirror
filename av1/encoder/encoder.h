@@ -196,6 +196,7 @@ typedef enum {
   MOD_LPF,          // Deblocking loop filter
   MOD_CDEF_SEARCH,  // CDEF search
   MOD_CDEF,         // CDEF frame
+  MOD_LR_SEARCH,    // Loop restoration search
   MOD_LR,           // Loop restoration filtering
   MOD_PACK_BS,      // Pack bitstream
   MOD_FRAME_ENC,    // Frame Parallel encode
@@ -1739,6 +1740,137 @@ typedef struct {
 } AV1LrPickStruct;
 
 /*!
+ * \brief Pixel-search phase executed by LR search worker threads.
+ */
+typedef enum {
+  LR_SEARCH_PHASE_ALL,    /*!< None + Wiener + SGR pixel search (single-pass) */
+  LR_SEARCH_PHASE_WIENER, /*!< None + Wiener pixel search (two-phase step 1) */
+  LR_SEARCH_PHASE_SGR,    /*!< SGR pixel search on non-pruned RUs (step 2) */
+} LR_SEARCH_PHASE;
+
+/*!
+ * \brief Descriptor for a single restoration unit pixel-search job.
+ */
+typedef struct AV1LrSearchJob {
+  /*!
+   * Plane index (0 = Y, 1 = U, 2 = V).
+   */
+  int plane;
+
+  /*!
+   * Restoration unit index within the plane.
+   */
+  int unit_idx;
+
+  /*!
+   * Pixel limits of the restoration unit within the plane.
+   */
+  RestorationTileLimits limits;
+} AV1LrSearchJob;
+
+/*!
+ * \brief Per-worker scratch buffers for multi-threaded LR pixel search.
+ */
+typedef struct AV1LrSearchWorkerData {
+  /*!
+   * 32-byte-aligned backing buffer for read-only per-RU stripe filtering
+   * (size RESTORATION_STRIPE_BUF_SIZE(highbd), lazily allocated per worker).
+   */
+  uint8_t *stripe_buf;
+
+  /*!
+   * Allocated byte size of stripe_buf.
+   */
+  size_t stripe_buf_size;
+
+  /*!
+   * Per-worker Wiener SIMD scratch buffer holding dgd_avg and src_avg
+   * (allocated only on AVX2/NEON/SVE builds when Wiener is enabled).
+   */
+  int16_t *dgd_avg;
+
+  /*!
+   * Active SGR temporary buffer for the current dispatch. Borrowed from
+   * cm->rst_tmpbuf or mt_info->lr_row_sync when available, otherwise points to
+   * owned_rst_tmpbuf. Refreshed on every dispatch to avoid stale pointers.
+   */
+  int32_t *rst_tmpbuf;
+
+  /*!
+   * Fallback heap-allocated SGR temporary buffer owned by this worker when
+   * lr_row_sync does not supply one.
+   */
+  int32_t *owned_rst_tmpbuf;
+} AV1LrSearchWorkerData;
+
+/*!
+ * \brief Multi-thread synchronization and state for loop restoration search.
+ */
+typedef struct AV1LrSearchSync {
+#if CONFIG_MULTITHREAD
+  /*!
+   * Mutex protecting dynamic RU job dequeue and error abort flag.
+   */
+  pthread_mutex_t *mutex_;
+#endif  // CONFIG_MULTITHREAD
+
+  /*!
+   * Reusable backing array for building flat RU job lists across active planes.
+   */
+  AV1LrSearchJob *job_queue;
+
+  /*!
+   * Allocated capacity (number of AV1LrSearchJob entries) of job_queue.
+   */
+  int job_queue_size;
+
+  /*!
+   * Pointer to the active job array for the current worker dispatch.
+   */
+  const AV1LrSearchJob *jobs;
+
+  /*!
+   * Number of active jobs in the current dispatch.
+   */
+  int num_jobs;
+
+  /*!
+   * Next job index to dequeue (protected by mutex_).
+   */
+  int next_job;
+
+  /*!
+   * Pixel-search phase executed by worker threads in the current dispatch.
+   */
+  LR_SEARCH_PHASE phase;
+
+  /*!
+   * Source frame buffer for the current dispatch.
+   */
+  const YV12_BUFFER_CONFIG *src;
+
+  /*!
+   * Flags indicating which restoration filter types are disabled.
+   */
+  bool disable_lr_filter[RESTORE_TYPES];
+
+  /*!
+   * Per-worker scratch buffer array (length allocated_workers).
+   */
+  AV1LrSearchWorkerData *worker_data;
+
+  /*!
+   * Number of worker_data entries currently allocated.
+   */
+  int allocated_workers;
+
+  /*!
+   * Set to true by a worker that encounters an error to abort other workers.
+   */
+  bool lr_search_mt_exit;
+} AV1LrSearchSync;
+
+/*!
  * \brief Primary Encoder parameters related to multi-threading.
  */
 typedef struct PrimaryMultiThreadInfo {
@@ -1841,6 +1973,11 @@ typedef struct MultiThreadInfo {
    * Loop Filter multi-threading object.
    */
   AV1LfSync lf_row_sync;
+
+  /*!
+   * Loop Restoration search multi-threading object.
+   */
+  AV1LrSearchSync lr_search_sync;
 
   /*!
    * Loop Restoration multi-threading object.

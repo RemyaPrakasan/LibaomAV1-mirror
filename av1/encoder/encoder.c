@@ -1867,6 +1867,10 @@ void av1_remove_compressor(AV1_COMP *cpi) {
 #endif
   av1_row_mt_mem_dealloc(cpi);
 
+#if !CONFIG_REALTIME_ONLY
+  av1_lr_search_mt_dealloc(&mt_info->lr_search_sync);
+#endif
+
   if (mt_info->num_workers > 1) {
     av1_row_mt_sync_mem_dealloc(&cpi->ppi->intra_row_mt_sync);
     av1_loop_filter_dealloc(&mt_info->lf_row_sync);

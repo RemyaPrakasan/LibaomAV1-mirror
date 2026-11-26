@@ -2051,6 +2051,51 @@ static void restoration_search(AV1_COMMON *cm, int plane, RestSearchCtxt *rsc,
   }
 }
 
+void av1_lr_search_process_ru(AV1_COMP *cpi, const YV12_BUFFER_CONFIG *src,
+                              const AV1LrSearchJob *job, LR_SEARCH_PHASE phase,
+                              const bool *disable_lr_filter,
+                              AV1LrSearchWorkerData *worker_data,
+                              struct aom_internal_error_info *error_info) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const int plane = job->plane;
+  const int unit_idx = job->unit_idx;
+  const RestorationTileLimits *const limits = &job->limits;
+  RestUnitSearchInfo *const rusi = &cpi->pick_lr_ctxt.rusi[plane][unit_idx];
+
+  RestorationUnitStripeBuf ru_stripe_buf;
+  ru_stripe_buf.buf = worker_data->stripe_buf;
+  ru_stripe_buf.num_stripes = 0;
+
+  RestSearchCtxt rsc;
+  init_rsc(src, cm, /*x=*/NULL, &cpi->sf.lpf_sf, plane,
+           cpi->pick_lr_ctxt.rusi[plane], &cpi->trial_frame_rst, &rsc);
+  rsc.stripe_buf = &ru_stripe_buf;
+  rsc.rst_tmpbuf = worker_data->rst_tmpbuf;
+  rsc.error_info = error_info;
+  rsc.dgd_avg = worker_data->dgd_avg;
+  rsc.src_avg = worker_data->dgd_avg
+                    ? (worker_data->dgd_avg +
+                       3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX)
+                    : NULL;
+
+  if (phase == LR_SEARCH_PHASE_ALL || phase == LR_SEARCH_PHASE_WIENER) {
+    rusi->skip_sgr_eval = 0;
+    rusi->sse[RESTORE_WIENER] = INT64_MAX;
+    rusi->sse[RESTORE_SGRPROJ] = INT64_MAX;
+    if (!disable_lr_filter[RESTORE_NONE]) {
+      search_norestore_ru(&rsc, limits, unit_idx);
+    }
+    if (!disable_lr_filter[RESTORE_WIENER]) {
+      search_wiener_pixel_ru(&rsc, limits, unit_idx);
+    }
+  }
+  if (phase == LR_SEARCH_PHASE_ALL || phase == LR_SEARCH_PHASE_SGR) {
+    if (!disable_lr_filter[RESTORE_SGRPROJ]) {
+      search_sgrproj_pixel_ru(&rsc, limits, unit_idx);
+    }
+  }
+}
+
 static inline void av1_derive_flags_for_lr_processing(
     const LOOP_FILTER_SPEED_FEATURES *lpf_sf, bool *disable_lr_filter) {
   const bool is_wiener_disabled = lpf_sf->disable_wiener_filter;
