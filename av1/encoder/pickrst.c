@@ -29,6 +29,7 @@
 
 #include "av1/encoder/av1_quantize.h"
 #include "av1/encoder/encoder.h"
+#include "av1/encoder/ethread.h"
 #include "av1/encoder/picklpf.h"
 #include "av1/encoder/pickrst.h"
 
@@ -2182,6 +2183,158 @@ static void set_restoration_unit_size(AV1_COMMON *cm, RestorationInfo *rsi,
   rsi->vert_units = vert_units;
 }
 
+static RestorationType select_best_plane_rtype(
+    const AV1_COMMON *cm, const MACROBLOCK *x,
+    const LOOP_FILTER_SPEED_FEATURES *lpf_sf, const RestSearchCtxt *rsc,
+    int plane, const bool *disable_lr_filter) {
+  const int plane_num_units = cm->rst_info[plane].num_rest_units;
+  const RestorationType num_rtypes =
+      (plane_num_units > 1) ? RESTORE_TYPES : RESTORE_SWITCHABLE_TYPES;
+  RestorationType best_rtype = RESTORE_NONE;
+  double best_cost_this_plane = DBL_MAX;
+
+  for (RestorationType r = 0; r < num_rtypes; ++r) {
+    // Disable Loop restoration filter based on the flags set using speed
+    // feature 'disable_wiener_filter' and 'disable_sgr_filter'.
+    if (disable_lr_filter[r]) continue;
+
+    // Restrict loop restoration search to RESTORE_SWITCHABLE by skipping
+    // WIENER and SGRPROJ.
+    if (lpf_sf->switchable_lr_with_bias_level > 0 &&
+        (r == RESTORE_WIENER || r == RESTORE_SGRPROJ))
+      continue;
+
+    double cost_this_plane = RDCOST_DBL_WITH_NATIVE_BD_DIST(
+        x->rdmult, rsc->total_bits[r] >> 4, rsc->total_sse[r],
+        cm->seq_params->bit_depth);
+
+    if (cost_this_plane < best_cost_this_plane) {
+      best_cost_this_plane = cost_this_plane;
+      best_rtype = r;
+    }
+  }
+  return best_rtype;
+}
+
+// Multi-threaded loop restoration search across all active planes for a given
+// luma_unit_size. Builds a flat queue of independent RU pixel-search jobs
+// (Luma first, then Chroma for natural LPT load balancing), dispatches heavy
+// pixel searches to worker threads via av1_lr_search_ru_mt(), and performs
+// sequential tile-ordered RD evaluation on the main thread to preserve exact
+// single-thread bitmatch.
+static void restoration_search_planes_mt(
+    AV1_COMP *cpi, const YV12_BUFFER_CONFIG *src, int plane_start,
+    int plane_end, int luma_unit_size, const bool *disable_lr_filter,
+    RestorationType *best_rtype, int64_t *bits_this_size,
+    int64_t *sse_this_size) {
+  AV1_COMMON *const cm = &cpi->common;
+  const MACROBLOCK *const x = &cpi->td.mb;
+  const LOOP_FILTER_SPEED_FEATURES *const lpf_sf = &cpi->sf.lpf_sf;
+  AV1LrSearchSync *const lr_search_sync = &cpi->mt_info.lr_search_sync;
+
+  int total_units = 0;
+  for (int plane = plane_start; plane <= plane_end; ++plane) {
+    set_restoration_unit_size(cm, &cm->rst_info[plane], plane > 0,
+                              luma_unit_size);
+    total_units += cm->rst_info[plane].num_rest_units;
+  }
+
+  if (total_units <= 0) return;
+
+  if (total_units > lr_search_sync->job_queue_size) {
+    aom_free(lr_search_sync->job_queue);
+    lr_search_sync->job_queue = NULL;
+    lr_search_sync->job_queue_size = 0;
+    CHECK_MEM_ERROR(cm, lr_search_sync->job_queue,
+                    (AV1LrSearchJob *)aom_malloc(
+                        total_units * sizeof(*lr_search_sync->job_queue)));
+    lr_search_sync->job_queue_size = total_units;
+  }
+
+  AV1LrSearchJob *const jobs = lr_search_sync->job_queue;
+  RestSearchCtxt rsc_planes[MAX_MB_PLANE];
+  int num_jobs = 0;
+
+  for (int plane = plane_start; plane <= plane_end; ++plane) {
+    const int is_uv = plane > 0;
+    const int ss_y = is_uv && cm->seq_params->subsampling_y;
+    const RestorationInfo *const rsi = &cm->rst_info[plane];
+    const int ru_size = rsi->restoration_unit_size;
+    int plane_w, plane_h;
+    av1_get_upsampled_plane_size(cm, is_uv, &plane_w, &plane_h);
+
+    init_rsc(src, cm, x, lpf_sf, plane, cpi->pick_lr_ctxt.rusi[plane],
+             &cpi->trial_frame_rst, &rsc_planes[plane]);
+    reset_rsc(&rsc_planes[plane]);
+
+    for (int rrow = 0; rrow < rsi->vert_units; ++rrow) {
+      for (int rcol = 0; rcol < rsi->horz_units; ++rcol) {
+        AV1LrSearchJob *const job = &jobs[num_jobs++];
+        job->plane = plane;
+        job->unit_idx = rrow * rsi->horz_units + rcol;
+        get_rest_unit_limits(rrow, rcol, ru_size, plane_w, plane_h, ss_y,
+                             &job->limits);
+      }
+    }
+  }
+  assert(num_jobs == total_units);
+
+  const bool need_two_phase = !disable_lr_filter[RESTORE_WIENER] &&
+                              !disable_lr_filter[RESTORE_SGRPROJ] &&
+                              (lpf_sf->prune_sgr_based_on_wiener > 0);
+
+  if (!need_two_phase) {
+    if (!disable_lr_filter[RESTORE_NONE]) {
+      av1_lr_search_ru_mt(cpi, src, jobs, num_jobs, LR_SEARCH_PHASE_ALL,
+                          disable_lr_filter);
+    }
+    for (int plane = plane_start; plane <= plane_end; ++plane) {
+      eval_restoration_rd_plane(cm, plane, &rsc_planes[plane],
+                                disable_lr_filter, /*eval_wiener=*/true,
+                                /*eval_sgr_switchable=*/true);
+    }
+  } else {
+    // Phase 1: parallel None + Wiener pixel search across all active planes.
+    av1_lr_search_ru_mt(cpi, src, jobs, num_jobs, LR_SEARCH_PHASE_WIENER,
+                        disable_lr_filter);
+
+    // Phase 1 RD evaluation: sequential per-tile Wiener costing sets exact
+    // skip_sgr_eval per RU.
+    for (int plane = plane_start; plane <= plane_end; ++plane) {
+      eval_restoration_rd_plane(cm, plane, &rsc_planes[plane],
+                                disable_lr_filter, /*eval_wiener=*/true,
+                                /*eval_sgr_switchable=*/false);
+    }
+
+    // Phase 2: compact job queue to non-pruned RUs and dispatch SGR search.
+    int num_sgr_jobs = 0;
+    for (int j = 0; j < num_jobs; ++j) {
+      const AV1LrSearchJob job = jobs[j];
+      if (!cpi->pick_lr_ctxt.rusi[job.plane][job.unit_idx].skip_sgr_eval) {
+        jobs[num_sgr_jobs++] = job;
+      }
+    }
+    if (num_sgr_jobs > 0) {
+      av1_lr_search_ru_mt(cpi, src, jobs, num_sgr_jobs, LR_SEARCH_PHASE_SGR,
+                          disable_lr_filter);
+    }
+
+    // Phase 2 RD evaluation: sequential per-tile SGR and Switchable costing.
+    for (int plane = plane_start; plane <= plane_end; ++plane) {
+      eval_restoration_rd_plane(cm, plane, &rsc_planes[plane],
+                                disable_lr_filter, /*eval_wiener=*/false,
+                                /*eval_sgr_switchable=*/true);
+    }
+  }
+
+  for (int plane = plane_start; plane <= plane_end; ++plane) {
+    best_rtype[plane] = select_best_plane_rtype(
+        cm, x, lpf_sf, &rsc_planes[plane], plane, disable_lr_filter);
+    *bits_this_size += rsc_planes[plane].total_bits[best_rtype[plane]];
+    *sse_this_size += rsc_planes[plane].total_sse[best_rtype[plane]];
+  }
+}
+
 void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   AV1_COMMON *const cm = &cpi->common;
   MACROBLOCK *const x = &cpi->td.mb;
@@ -2189,6 +2342,7 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   const LOOP_FILTER_SPEED_FEATURES *lpf_sf = &cpi->sf.lpf_sf;
   const int num_planes = av1_num_planes(cm);
   const int highbd = cm->seq_params->use_highbitdepth;
+  const bool use_mt = cpi->mt_info.num_mod_workers[MOD_LR_SEARCH] > 1;
   assert(!cm->features.all_lossless);
 
   av1_fill_lr_rates(&x->mode_costs, x->e_mbd.tile_ctx);
@@ -2227,13 +2381,15 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   rsc.rst_tmpbuf = cm->rst_tmpbuf;
   rsc.error_info = cm->error;
 
-  // Allocate read-only per-RU stripe buffer for trial restoration filtering so
-  // cm->cur_frame->buf is never mutated in place. Zero-initialized once per
-  // frame to keep SIMD padding lanes defined.
+  // Allocate read-only per-RU stripe buffer for single-threaded trial
+  // restoration filtering so cm->cur_frame->buf is never mutated in place.
+  // In MT mode, workers maintain their own persistent stripe buffers in
+  // cpi->mt_info.lr_search_sync.
   RestorationUnitStripeBuf ru_stripe_buf;
   ru_stripe_buf.buf = NULL;
   ru_stripe_buf.num_stripes = 0;
-  if (!lpf_sf->disable_wiener_filter || !lpf_sf->disable_sgr_filter) {
+  if (!use_mt &&
+      (!lpf_sf->disable_wiener_filter || !lpf_sf->disable_sgr_filter)) {
     const size_t stripe_buf_size = RESTORATION_STRIPE_BUF_SIZE(highbd);
     aom_free(cpi->pick_lr_ctxt.stripe_buf);
     CHECK_MEM_ERROR(cm, cpi->pick_lr_ctxt.stripe_buf,
@@ -2257,9 +2413,10 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
   // allocate these buffers only for the SIMD extensions that make use of them
   // (i.e. AVX2 for low bitdepth and NEON and SVE for low and high bitdepth).
 #if HAVE_AVX2
-  bool allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter && !highbd;
+  bool allocate_buffers =
+      !use_mt && !cpi->sf.lpf_sf.disable_wiener_filter && !highbd;
 #elif HAVE_NEON || HAVE_SVE
-  bool allocate_buffers = !cpi->sf.lpf_sf.disable_wiener_filter;
+  bool allocate_buffers = !use_mt && !cpi->sf.lpf_sf.disable_wiener_filter;
 #endif
   if (allocate_buffers) {
     const int buf_size = sizeof(*cpi->pick_lr_ctxt.dgd_avg) * 6 *
@@ -2323,41 +2480,24 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
     int64_t sse_this_size = 0;
     RestorationType best_rtype[MAX_MB_PLANE] = { RESTORE_NONE, RESTORE_NONE,
                                                  RESTORE_NONE };
-    for (int plane = plane_start; plane <= plane_end; ++plane) {
-      set_restoration_unit_size(cm, &cm->rst_info[plane], plane > 0,
-                                luma_unit_size);
-      init_rsc(src, &cpi->common, x, lpf_sf, plane,
-               cpi->pick_lr_ctxt.rusi[plane], &cpi->trial_frame_rst, &rsc);
+    if (use_mt) {
+      restoration_search_planes_mt(cpi, src, plane_start, plane_end,
+                                   luma_unit_size, disable_lr_filter,
+                                   best_rtype, &bits_this_size, &sse_this_size);
+    } else {
+      for (int plane = plane_start; plane <= plane_end; ++plane) {
+        set_restoration_unit_size(cm, &cm->rst_info[plane], plane > 0,
+                                  luma_unit_size);
+        init_rsc(src, &cpi->common, x, lpf_sf, plane,
+                 cpi->pick_lr_ctxt.rusi[plane], &cpi->trial_frame_rst, &rsc);
 
-      restoration_search(cm, plane, &rsc, disable_lr_filter);
+        restoration_search(cm, plane, &rsc, disable_lr_filter);
 
-      const int plane_num_units = cm->rst_info[plane].num_rest_units;
-      const RestorationType num_rtypes =
-          (plane_num_units > 1) ? RESTORE_TYPES : RESTORE_SWITCHABLE_TYPES;
-      double best_cost_this_plane = DBL_MAX;
-      for (RestorationType r = 0; r < num_rtypes; ++r) {
-        // Disable Loop restoration filter based on the flags set using speed
-        // feature 'disable_wiener_filter' and 'disable_sgr_filter'.
-        if (disable_lr_filter[r]) continue;
-
-        // Restrict loop restoration search to RESTORE_SWITCHABLE by skipping
-        // WIENER and SGRPROJ.
-        if (lpf_sf->switchable_lr_with_bias_level > 0 &&
-            (r == RESTORE_WIENER || r == RESTORE_SGRPROJ))
-          continue;
-
-        double cost_this_plane = RDCOST_DBL_WITH_NATIVE_BD_DIST(
-            x->rdmult, rsc.total_bits[r] >> 4, rsc.total_sse[r],
-            cm->seq_params->bit_depth);
-
-        if (cost_this_plane < best_cost_this_plane) {
-          best_cost_this_plane = cost_this_plane;
-          best_rtype[plane] = r;
-        }
+        best_rtype[plane] = select_best_plane_rtype(cm, x, lpf_sf, &rsc, plane,
+                                                    disable_lr_filter);
+        bits_this_size += rsc.total_bits[best_rtype[plane]];
+        sse_this_size += rsc.total_sse[best_rtype[plane]];
       }
-
-      bits_this_size += rsc.total_bits[best_rtype[plane]];
-      sse_this_size += rsc.total_sse[best_rtype[plane]];
     }
 
     double cost_this_size = RDCOST_DBL_WITH_NATIVE_BD_DIST(
@@ -2405,9 +2545,10 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
 
 #if HAVE_AVX2 || HAVE_NEON || HAVE_SVE
 #if HAVE_AVX2
-  bool free_buffers = !cpi->sf.lpf_sf.disable_wiener_filter && !highbd;
+  bool free_buffers =
+      !use_mt && !cpi->sf.lpf_sf.disable_wiener_filter && !highbd;
 #elif HAVE_NEON || HAVE_SVE
-  bool free_buffers = !cpi->sf.lpf_sf.disable_wiener_filter;
+  bool free_buffers = !use_mt && !cpi->sf.lpf_sf.disable_wiener_filter;
 #endif
   if (free_buffers) {
     aom_free(cpi->pick_lr_ctxt.dgd_avg);
