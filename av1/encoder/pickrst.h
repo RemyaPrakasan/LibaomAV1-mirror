@@ -119,6 +119,29 @@ static inline uint16_t find_average_highbd(const uint16_t *src, int h_start,
  */
 void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *sd, AV1_COMP *cpi);
 
+/*!\brief Run LR search for a single (plane, tile) job.
+ *
+ * \ingroup in_loop_restoration
+ * Thread-safe per-(plane, tile) entrypoint invoked by LR search worker
+ * threads. Reads from the shared source and reconstructed frame buffers
+ * without mutating them, writes only to the tile's disjoint restoration unit
+ * rectangles in \c cpi->trial_frame_rst and to
+ * \c cpi->pick_lr_ctxt.rusi[plane][unit_idx], accumulates per-plane RD totals
+ * into \c worker_data, and uses caller-provided per-worker scratch buffers.
+ *
+ * \param[in]       cpi                Top-level encoder structure
+ * \param[in]       src                Source frame buffer
+ * \param[in]       job                (plane, tile) job descriptor
+ * \param[in]       disable_lr_filter  Per-filter-type disable flags
+ * \param[in,out]   worker_data        Per-worker scratch buffers and totals
+ * \param[in,out]   error_info         Per-worker error context for setjmp
+ */
+void av1_lr_search_process_tile(AV1_COMP *cpi, const YV12_BUFFER_CONFIG *src,
+                                const AV1LrSearchJob *job,
+                                const bool *disable_lr_filter,
+                                AV1LrSearchWorkerData *worker_data,
+                                struct aom_internal_error_info *error_info);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif

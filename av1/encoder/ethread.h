@@ -99,6 +99,14 @@ void av1_init_cdef_worker(AV1_COMP *cpi);
 
 #if !CONFIG_REALTIME_ONLY
 void av1_init_lr_mt_buffers(AV1_COMP *cpi);
+
+void av1_lr_search_tile_plane_mt(
+    AV1_COMP *cpi, const YV12_BUFFER_CONFIG *src, const AV1LrSearchJob *jobs,
+    int num_jobs, const bool *disable_lr_filter,
+    int64_t total_sse[MAX_MB_PLANE][RESTORE_TYPES],
+    int64_t total_bits[MAX_MB_PLANE][RESTORE_TYPES]);
+
+void av1_lr_search_mt_dealloc(AV1LrSearchSync *lr_search_sync);
 #endif
 
 #if CONFIG_MULTITHREAD

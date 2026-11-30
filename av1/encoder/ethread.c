@@ -33,6 +33,9 @@
 #include "av1/encoder/global_motion_facade.h"
 #include "av1/encoder/intra_mode_search_utils.h"
 #include "av1/encoder/picklpf.h"
+#if !CONFIG_REALTIME_ONLY
+#include "av1/encoder/pickrst.h"
+#endif
 #include "av1/encoder/rdopt.h"
 #include "aom_dsp/aom_dsp_common.h"
 #include "av1/encoder/temporal_filter.h"
@@ -913,6 +916,16 @@ void av1_init_mt_sync(AV1_COMP *cpi, int is_first_pass) {
 
 #if !CONFIG_REALTIME_ONLY
     if (cm->seq_params->enable_restoration) {
+      // Initialize loop restoration search MT object.
+      AV1LrSearchSync *lr_search_sync = &mt_info->lr_search_sync;
+      if (lr_search_sync->mutex_ == NULL) {
+        CHECK_MEM_ERROR(cm, lr_search_sync->mutex_,
+                        aom_malloc(sizeof(*(lr_search_sync->mutex_))));
+        if (lr_search_sync->mutex_) {
+          pthread_mutex_init(lr_search_sync->mutex_, NULL);
+        }
+      }
+
       // Initialize loop restoration MT object.
       AV1LrSync *lr_sync = &mt_info->lr_row_sync;
       int rst_unit_size = cpi->sf.lpf_sf.min_lr_unit_size;
@@ -3460,6 +3473,250 @@ void av1_cdef_mse_calc_frame_mt(AV1_COMP *cpi) {
   sync_enc_workers(mt_info, &cpi->common, num_workers);
 }
 
+#if !CONFIG_REALTIME_ONLY
+// Deallocate memory for loop restoration search multi-thread synchronization
+// and per-worker scratch buffers. Safe to call multiple times.
+void av1_lr_search_mt_dealloc(AV1LrSearchSync *lr_search_sync) {
+  assert(lr_search_sync != NULL);
+#if CONFIG_MULTITHREAD
+  if (lr_search_sync->mutex_ != NULL) {
+    pthread_mutex_destroy(lr_search_sync->mutex_);
+    aom_free(lr_search_sync->mutex_);
+  }
+#endif  // CONFIG_MULTITHREAD
+  aom_free(lr_search_sync->job_queue);
+  if (lr_search_sync->worker_data != NULL) {
+    for (int i = 0; i < lr_search_sync->allocated_workers; ++i) {
+      aom_free(lr_search_sync->worker_data[i].stripe_buf);
+      aom_free(lr_search_sync->worker_data[i].dgd_avg);
+      aom_free(lr_search_sync->worker_data[i].owned_rst_tmpbuf);
+    }
+    aom_free(lr_search_sync->worker_data);
+  }
+  av1_zero(*lr_search_sync);
+}
+
+// Ensures per-worker scratch buffers are allocated for num_workers and
+// refreshes SGR rst_tmpbuf pointers for the current dispatch.
+static void alloc_lr_search_worker_buffers(AV1_COMP *cpi, int num_workers,
+                                           const bool *disable_lr_filter) {
+  AV1_COMMON *const cm = &cpi->common;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV1LrSearchSync *const lr_search_sync = &mt_info->lr_search_sync;
+  AV1LrSync *const lr_sync = &mt_info->lr_row_sync;
+  const int highbd = cm->seq_params->use_highbitdepth;
+  const bool need_stripe_buf =
+      !disable_lr_filter[RESTORE_WIENER] || !disable_lr_filter[RESTORE_SGRPROJ];
+  const size_t req_stripe_size = RESTORATION_STRIPE_BUF_SIZE(highbd);
+
+#if CONFIG_MULTITHREAD
+  if (lr_search_sync->mutex_ == NULL) {
+    CHECK_MEM_ERROR(cm, lr_search_sync->mutex_,
+                    aom_malloc(sizeof(*(lr_search_sync->mutex_))));
+    if (lr_search_sync->mutex_) {
+      pthread_mutex_init(lr_search_sync->mutex_, NULL);
+    }
+  }
+#endif  // CONFIG_MULTITHREAD
+
+  if (num_workers > lr_search_sync->allocated_workers) {
+    AV1LrSearchWorkerData *new_wd;
+    CHECK_MEM_ERROR(
+        cm, new_wd,
+        (AV1LrSearchWorkerData *)aom_calloc(num_workers, sizeof(*new_wd)));
+    if (lr_search_sync->worker_data != NULL) {
+      memcpy(new_wd, lr_search_sync->worker_data,
+             lr_search_sync->allocated_workers * sizeof(*new_wd));
+      aom_free(lr_search_sync->worker_data);
+    }
+    lr_search_sync->worker_data = new_wd;
+    lr_search_sync->allocated_workers = num_workers;
+  }
+
+#if HAVE_AVX2 || HAVE_NEON || HAVE_SVE
+#if HAVE_AVX2
+  const bool need_dgd_avg = !disable_lr_filter[RESTORE_WIENER] && !highbd;
+#elif HAVE_NEON || HAVE_SVE
+  const bool need_dgd_avg = !disable_lr_filter[RESTORE_WIENER];
+#endif
+  const size_t dgd_avg_size =
+      sizeof(int16_t) * 6 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
+#endif
+
+  for (int i = 0; i < num_workers; ++i) {
+    AV1LrSearchWorkerData *const wd = &lr_search_sync->worker_data[i];
+
+    if (need_stripe_buf &&
+        (wd->stripe_buf == NULL || wd->stripe_buf_size < req_stripe_size)) {
+      aom_free(wd->stripe_buf);
+      wd->stripe_buf = NULL;
+      wd->stripe_buf_size = 0;
+      CHECK_MEM_ERROR(cm, wd->stripe_buf,
+                      (uint8_t *)aom_memalign(32, req_stripe_size));
+      memset(wd->stripe_buf, 0, req_stripe_size);
+      wd->stripe_buf_size = req_stripe_size;
+    }
+
+#if HAVE_AVX2 || HAVE_NEON || HAVE_SVE
+    if (need_dgd_avg && wd->dgd_avg == NULL) {
+      CHECK_MEM_ERROR(cm, wd->dgd_avg,
+                      (int16_t *)aom_memalign(32, dgd_avg_size));
+      memset(wd->dgd_avg, 0, dgd_avg_size);
+    }
+#endif
+
+    // Refresh SGR tmpbuf pointers on every dispatch. Worker 0 reuses
+    // cm->rst_tmpbuf and workers 1..N-1 borrow the independent buffers from
+    // mt_info->lr_row_sync (which is idle during LR search), falling back to a
+    // worker-owned buffer if lr_row_sync has fewer entries.
+    if (!disable_lr_filter[RESTORE_SGRPROJ]) {
+      if (i == 0 && cm->rst_tmpbuf != NULL) {
+        wd->rst_tmpbuf = cm->rst_tmpbuf;
+      } else if (i > 0 && lr_sync->lrworkerdata != NULL &&
+                 (i - 1) < lr_sync->num_workers - 1 &&
+                 lr_sync->lrworkerdata[i - 1].rst_tmpbuf != NULL &&
+                 lr_sync->lrworkerdata[i - 1].rst_tmpbuf != cm->rst_tmpbuf) {
+        wd->rst_tmpbuf = lr_sync->lrworkerdata[i - 1].rst_tmpbuf;
+      } else {
+        if (wd->owned_rst_tmpbuf == NULL) {
+          CHECK_MEM_ERROR(cm, wd->owned_rst_tmpbuf,
+                          (int32_t *)aom_memalign(16, RESTORATION_TMPBUF_SIZE));
+        }
+        wd->rst_tmpbuf = wd->owned_rst_tmpbuf;
+      }
+    } else {
+      wd->rst_tmpbuf = NULL;
+    }
+  }
+}
+
+// Dequeues the next (plane, tile) LR search job. Returns 1 if a job was
+// obtained, 0 if all jobs are claimed or a worker error triggered abort.
+static int lr_search_get_next_job(AV1LrSearchSync *lr_search_sync,
+                                  int *job_idx) {
+  int has_job = 0;
+#if CONFIG_MULTITHREAD
+  pthread_mutex_lock(lr_search_sync->mutex_);
+#endif  // CONFIG_MULTITHREAD
+  if (!lr_search_sync->lr_search_mt_exit &&
+      lr_search_sync->next_job < lr_search_sync->num_jobs) {
+    *job_idx = lr_search_sync->next_job;
+    lr_search_sync->next_job++;
+    has_job = 1;
+  }
+#if CONFIG_MULTITHREAD
+  pthread_mutex_unlock(lr_search_sync->mutex_);
+#endif  // CONFIG_MULTITHREAD
+  return has_job;
+}
+
+// Worker hook for tile-plane LR search multi-threading.
+static int lr_search_worker_hook(void *arg1, void *arg2) {
+  EncWorkerData *const thread_data = (EncWorkerData *)arg1;
+  AV1LrSearchSync *const lr_search_sync = (AV1LrSearchSync *)arg2;
+  AV1_COMP *const cpi = thread_data->cpi;
+  struct aom_internal_error_info *const error_info = &thread_data->error_info;
+  AV1LrSearchWorkerData *const worker_data =
+      &lr_search_sync->worker_data[thread_data->thread_id];
+
+  // The jmp_buf is valid only for the duration of the function that calls
+  // setjmp(). Reset 'setjmp' to 0 before returning.
+  if (setjmp(error_info->jmp)) {
+    error_info->setjmp = 0;
+#if CONFIG_MULTITHREAD
+    pthread_mutex_lock(lr_search_sync->mutex_);
+    lr_search_sync->lr_search_mt_exit = true;
+    pthread_mutex_unlock(lr_search_sync->mutex_);
+#endif  // CONFIG_MULTITHREAD
+    return 0;
+  }
+  error_info->setjmp = 1;
+
+  int job_idx;
+  while (lr_search_get_next_job(lr_search_sync, &job_idx)) {
+    av1_lr_search_process_tile(
+        cpi, lr_search_sync->src, &lr_search_sync->jobs[job_idx],
+        lr_search_sync->disable_lr_filter, worker_data, error_info);
+  }
+  error_info->setjmp = 0;
+  return 1;
+}
+
+// Assigns LR search hook function and thread data to each worker.
+static void prepare_lr_search_workers(AV1_COMP *cpi, AVxWorkerHook hook,
+                                      int num_workers) {
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  for (int i = num_workers - 1; i >= 0; --i) {
+    AVxWorker *const worker = &mt_info->workers[i];
+    EncWorkerData *const thread_data = &mt_info->tile_thr_data[i];
+
+    thread_data->cpi = cpi;
+    thread_data->thread_id = i;
+    if (i == 0) {
+      // sync_enc_workers() restores
+      // worker_main->data1->td->mb.e_mbd.error_info.
+      thread_data->td = &cpi->td;
+    }
+    worker->hook = hook;
+    worker->data1 = thread_data;
+    worker->data2 = &mt_info->lr_search_sync;
+  }
+}
+
+// Dispatches independent (plane, tile) LR search jobs across worker threads
+// and reduces exact int64_t per-plane SSE and bit totals on the main thread.
+void av1_lr_search_tile_plane_mt(
+    AV1_COMP *cpi, const YV12_BUFFER_CONFIG *src, const AV1LrSearchJob *jobs,
+    int num_jobs, const bool *disable_lr_filter,
+    int64_t total_sse[MAX_MB_PLANE][RESTORE_TYPES],
+    int64_t total_bits[MAX_MB_PLANE][RESTORE_TYPES]) {
+  for (int p = 0; p < MAX_MB_PLANE; ++p) {
+    for (int r = 0; r < RESTORE_TYPES; ++r) {
+      total_sse[p][r] = 0;
+      total_bits[p][r] = 0;
+    }
+  }
+  if (num_jobs <= 0) return;
+
+  AV1_COMMON *const cm = &cpi->common;
+  MultiThreadInfo *const mt_info = &cpi->mt_info;
+  AV1LrSearchSync *const lr_search_sync = &mt_info->lr_search_sync;
+  const int num_workers =
+      AOMMIN(mt_info->num_mod_workers[MOD_LR_SEARCH], num_jobs);
+  assert(num_workers >= 1);
+
+  alloc_lr_search_worker_buffers(cpi, num_workers, disable_lr_filter);
+
+  for (int i = 0; i < num_workers; ++i) {
+    AV1LrSearchWorkerData *const wd = &lr_search_sync->worker_data[i];
+    memset(wd->total_sse, 0, sizeof(wd->total_sse));
+    memset(wd->total_bits, 0, sizeof(wd->total_bits));
+  }
+
+  lr_search_sync->jobs = jobs;
+  lr_search_sync->num_jobs = num_jobs;
+  lr_search_sync->next_job = 0;
+  lr_search_sync->src = src;
+  memcpy(lr_search_sync->disable_lr_filter, disable_lr_filter,
+         sizeof(lr_search_sync->disable_lr_filter));
+  lr_search_sync->lr_search_mt_exit = false;
+
+  prepare_lr_search_workers(cpi, lr_search_worker_hook, num_workers);
+  launch_workers(mt_info, num_workers);
+  sync_enc_workers(mt_info, cm, num_workers);
+
+  for (int i = 0; i < num_workers; ++i) {
+    const AV1LrSearchWorkerData *const wd = &lr_search_sync->worker_data[i];
+    for (int p = 0; p < MAX_MB_PLANE; ++p) {
+      for (int r = 0; r < RESTORE_TYPES; ++r) {
+        total_sse[p][r] += wd->total_sse[p][r];
+        total_bits[p][r] += wd->total_bits[p][r];
+      }
+    }
+  }
+}
+#endif  // !CONFIG_REALTIME_ONLY
+
 // Computes num_workers for temporal filter multi-threading.
 static inline int compute_num_tf_workers(const AV1_COMP *cpi) {
   // For single-pass encode, using no. of workers as per tf block size was not
@@ -3489,6 +3746,11 @@ static inline int compute_num_lf_workers(AV1_COMP *cpi) {
 
 // Computes num_workers for cdef multi-threading.
 static inline int compute_num_cdef_workers(AV1_COMP *cpi) {
+  return compute_num_enc_workers(cpi, cpi->oxcf.max_threads);
+}
+
+// Computes num_workers for loop-restoration search multi-threading.
+static inline int compute_num_lr_search_workers(AV1_COMP *cpi) {
   return compute_num_enc_workers(cpi, cpi->oxcf.max_threads);
 }
 
@@ -3537,6 +3799,9 @@ static int compute_num_mod_workers(AV1_COMP *cpi,
       num_mod_workers = compute_num_cdef_workers(cpi);
       break;
     case MOD_CDEF: num_mod_workers = compute_num_cdef_workers(cpi); break;
+    case MOD_LR_SEARCH:
+      num_mod_workers = compute_num_lr_search_workers(cpi);
+      break;
     case MOD_LR: num_mod_workers = compute_num_lr_workers(cpi); break;
     case MOD_PACK_BS: num_mod_workers = compute_num_pack_bs_workers(cpi); break;
     case MOD_FRAME_ENC:

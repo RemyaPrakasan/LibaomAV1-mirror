@@ -1878,14 +1878,16 @@ static inline void copy_unit_info(RestorationType frame_rtype,
     rui->sgrproj_info = rusi->sgrproj;
 }
 
-static void restoration_search(AV1_COMMON *cm, int plane, RestSearchCtxt *rsc,
-                               bool *disable_lr_filter) {
+static void restoration_search_tile(const AV1_COMMON *cm, int plane,
+                                    int tile_row, int tile_col,
+                                    RestSearchCtxt *rsc,
+                                    const bool *disable_lr_filter) {
   const BLOCK_SIZE sb_size = cm->seq_params->sb_size;
   const int mib_size_log2 = cm->seq_params->mib_size_log2;
   const CommonTileParams *tiles = &cm->tiles;
   const int is_uv = plane > 0;
   const int ss_y = is_uv && cm->seq_params->subsampling_y;
-  RestorationInfo *rsi = &cm->rst_info[plane];
+  const RestorationInfo *rsi = &cm->rst_info[plane];
   const int ru_size = rsi->restoration_unit_size;
   const int ext_size = ru_size * 3 / 2;
 
@@ -1900,6 +1902,69 @@ static void restoration_search(AV1_COMMON *cm, int plane, RestSearchCtxt *rsc,
   const RestorationType num_rtypes =
       (plane_num_units > 1) ? RESTORE_TYPES : RESTORE_SWITCHABLE_TYPES;
 
+  const int sb_row_start = tiles->row_start_sb[tile_row];
+  const int sb_row_end = tiles->row_start_sb[tile_row + 1];
+  const int sb_col_start = tiles->col_start_sb[tile_col];
+  const int sb_col_end = tiles->col_start_sb[tile_col + 1];
+
+  // Reset reference parameters for delta-coding at the start of each tile
+  rsc_on_tile(rsc);
+
+  for (int sb_row = sb_row_start; sb_row < sb_row_end; sb_row++) {
+    int mi_row = sb_row << mib_size_log2;
+    for (int sb_col = sb_col_start; sb_col < sb_col_end; sb_col++) {
+      int mi_col = sb_col << mib_size_log2;
+
+      int rcol0, rcol1, rrow0, rrow1;
+      int has_lr_info = av1_loop_restoration_corners_in_sb(
+          cm, plane, mi_row, mi_col, sb_size, &rcol0, &rcol1, &rrow0, &rrow1);
+
+      if (!has_lr_info) continue;
+
+      RestorationTileLimits limits;
+      for (int rrow = rrow0; rrow < rrow1; rrow++) {
+        int y0 = rrow * ru_size;
+        int remaining_h = plane_h - y0;
+        int h = (remaining_h < ext_size) ? remaining_h : ru_size;
+
+        limits.v_start = y0;
+        limits.v_end = y0 + h;
+        assert(limits.v_end <= plane_h);
+        // Offset upwards to align with the restoration processing stripe
+        const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
+        limits.v_start = AOMMAX(0, limits.v_start - voffset);
+        if (limits.v_end < plane_h) limits.v_end -= voffset;
+
+        for (int rcol = rcol0; rcol < rcol1; rcol++) {
+          int x0 = rcol * ru_size;
+          int remaining_w = plane_w - x0;
+          int w = (remaining_w < ext_size) ? remaining_w : ru_size;
+
+          limits.h_start = x0;
+          limits.h_end = x0 + w;
+          assert(limits.h_end <= plane_w);
+
+          const int unit_idx = rrow * rsi->horz_units + rcol;
+
+          rsc->skip_sgr_eval = 0;
+          rsc->stripe_buf->num_stripes = 0;
+          for (RestorationType r = RESTORE_NONE; r < num_rtypes; r++) {
+            if (disable_lr_filter[r]) continue;
+
+            funs[r](&limits, unit_idx, rsc, rsc->rst_tmpbuf, NULL,
+                    rsc->error_info);
+          }
+        }
+      }
+    }
+  }
+}
+
+static void restoration_search(const AV1_COMMON *cm, int plane,
+                               RestSearchCtxt *rsc,
+                               const bool *disable_lr_filter) {
+  const CommonTileParams *tiles = &cm->tiles;
+
   reset_rsc(rsc);
 
   // Iterate over restoration units in encoding order, so that each RU gets
@@ -1909,65 +1974,47 @@ static void restoration_search(AV1_COMMON *cm, int plane, RestSearchCtxt *rsc,
   //   * Each superblock within that tile, in raster order
   //     * Each LR unit which is coded within that superblock, in raster order
   for (int tile_row = 0; tile_row < tiles->rows; tile_row++) {
-    int sb_row_start = tiles->row_start_sb[tile_row];
-    int sb_row_end = tiles->row_start_sb[tile_row + 1];
     for (int tile_col = 0; tile_col < tiles->cols; tile_col++) {
-      int sb_col_start = tiles->col_start_sb[tile_col];
-      int sb_col_end = tiles->col_start_sb[tile_col + 1];
-
-      // Reset reference parameters for delta-coding at the start of each tile
-      rsc_on_tile(rsc);
-
-      for (int sb_row = sb_row_start; sb_row < sb_row_end; sb_row++) {
-        int mi_row = sb_row << mib_size_log2;
-        for (int sb_col = sb_col_start; sb_col < sb_col_end; sb_col++) {
-          int mi_col = sb_col << mib_size_log2;
-
-          int rcol0, rcol1, rrow0, rrow1;
-          int has_lr_info = av1_loop_restoration_corners_in_sb(
-              cm, plane, mi_row, mi_col, sb_size, &rcol0, &rcol1, &rrow0,
-              &rrow1);
-
-          if (!has_lr_info) continue;
-
-          RestorationTileLimits limits;
-          for (int rrow = rrow0; rrow < rrow1; rrow++) {
-            int y0 = rrow * ru_size;
-            int remaining_h = plane_h - y0;
-            int h = (remaining_h < ext_size) ? remaining_h : ru_size;
-
-            limits.v_start = y0;
-            limits.v_end = y0 + h;
-            assert(limits.v_end <= plane_h);
-            // Offset upwards to align with the restoration processing stripe
-            const int voffset = RESTORATION_UNIT_OFFSET >> ss_y;
-            limits.v_start = AOMMAX(0, limits.v_start - voffset);
-            if (limits.v_end < plane_h) limits.v_end -= voffset;
-
-            for (int rcol = rcol0; rcol < rcol1; rcol++) {
-              int x0 = rcol * ru_size;
-              int remaining_w = plane_w - x0;
-              int w = (remaining_w < ext_size) ? remaining_w : ru_size;
-
-              limits.h_start = x0;
-              limits.h_end = x0 + w;
-              assert(limits.h_end <= plane_w);
-
-              const int unit_idx = rrow * rsi->horz_units + rcol;
-
-              rsc->skip_sgr_eval = 0;
-              rsc->stripe_buf->num_stripes = 0;
-              for (RestorationType r = RESTORE_NONE; r < num_rtypes; r++) {
-                if (disable_lr_filter[r]) continue;
-
-                funs[r](&limits, unit_idx, rsc, rsc->rst_tmpbuf, NULL,
-                        rsc->error_info);
-              }
-            }
-          }
-        }
-      }
+      restoration_search_tile(cm, plane, tile_row, tile_col, rsc,
+                              disable_lr_filter);
     }
+  }
+}
+
+void av1_lr_search_process_tile(AV1_COMP *cpi, const YV12_BUFFER_CONFIG *src,
+                                const AV1LrSearchJob *job,
+                                const bool *disable_lr_filter,
+                                AV1LrSearchWorkerData *worker_data,
+                                struct aom_internal_error_info *error_info) {
+  const AV1_COMMON *const cm = &cpi->common;
+  const int plane = job->plane;
+
+  RestorationUnitStripeBuf ru_stripe_buf;
+  ru_stripe_buf.buf = worker_data->stripe_buf;
+  ru_stripe_buf.num_stripes = 0;
+
+  RestSearchCtxt rsc;
+  init_rsc(src, cm, &cpi->td.mb, &cpi->sf.lpf_sf, plane,
+           cpi->pick_lr_ctxt.rusi[plane], &cpi->trial_frame_rst, &rsc);
+  rsc.stripe_buf = &ru_stripe_buf;
+  rsc.rst_tmpbuf = worker_data->rst_tmpbuf;
+  rsc.error_info = error_info;
+  rsc.dgd_avg = worker_data->dgd_avg;
+  if (worker_data->dgd_avg != NULL) {
+    rsc.src_avg = worker_data->dgd_avg +
+                  3 * RESTORATION_UNITSIZE_MAX * RESTORATION_UNITSIZE_MAX;
+    assert(!((intptr_t)rsc.src_avg % 32));
+  } else {
+    rsc.src_avg = NULL;
+  }
+
+  reset_rsc(&rsc);
+  restoration_search_tile(cm, plane, job->tile_row, job->tile_col, &rsc,
+                          disable_lr_filter);
+
+  for (int r = 0; r < RESTORE_TYPES; ++r) {
+    worker_data->total_sse[plane][r] += rsc.total_sse[r];
+    worker_data->total_bits[plane][r] += rsc.total_bits[r];
   }
 }
 
