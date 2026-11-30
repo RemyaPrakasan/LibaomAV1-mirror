@@ -217,6 +217,34 @@ typedef struct {
   uint16_t tmp_save_above[RESTORATION_BORDER][RESTORATION_LINEBUFFER_WIDTH];
   uint16_t tmp_save_below[RESTORATION_BORDER][RESTORATION_LINEBUFFER_WIDTH];
 } RestorationLineBuffers;
+
+// Scratch buffer layout for read-only per-restoration-unit stripe filtering.
+// Each stripe in an RU is materialized with its stripe boundary context into a
+// private buffer so trial filtering never mutates the shared frame buffer.
+//
+// Horizontal padding of 32 pixels on each side guarantees:
+// - 32-byte alignment of pixel (0, 0) in both 8-bit and 16-bit (HBD) buffers
+// - coverage of RESTORATION_EXTRA_HORZ (4) on both sides
+// - safe SIMD over-reads when wiener_filter_stripe rounds the rightmost
+//   processing unit width up to a multiple of 16.
+#define RESTORATION_STRIPE_BUF_HORZ_PAD 32
+#define RESTORATION_STRIPE_BUF_STRIDE                                         \
+  ALIGN_POWER_OF_TWO(                                                         \
+      RESTORATION_UNITSIZE_MAX * 3 / 2 + 2 * RESTORATION_STRIPE_BUF_HORZ_PAD, \
+      5)
+// Vertical padding of 4 rows above and below each stripe covers both
+// RESTORATION_BORDER (3) and av1_highbd_wiener_convolve_add_src_avx2's
+// intermediate_height = h + SUBPEL_TAPS - 1 = h + 7 (reading row h + 3).
+#define RESTORATION_STRIPE_BUF_VERT_PAD 4
+// Worst-case stripes per RU: 4:2:0 chroma (ss_y = 1, 32-px stripes, 4-px
+// voffset) with unit_size = 256 has unit_h <= 387, requiring up to 13 stripes.
+#define RESTORATION_MAX_STRIPES_IN_RU 14
+#define RESTORATION_STRIPE_BUF_MAX_ROWS                         \
+  (RESTORATION_UNITSIZE_MAX * 3 / 2 + RESTORATION_UNIT_OFFSET + \
+   RESTORATION_MAX_STRIPES_IN_RU * 2 * RESTORATION_STRIPE_BUF_VERT_PAD)
+#define RESTORATION_STRIPE_BUF_SIZE(highbd)                                  \
+  ((size_t)RESTORATION_STRIPE_BUF_STRIDE * RESTORATION_STRIPE_BUF_MAX_ROWS * \
+   ((highbd) ? sizeof(uint16_t) : sizeof(uint8_t)))
 /*!\endcond */
 
 /*!\brief Parameters related to Restoration Stripe boundaries */
@@ -315,6 +343,20 @@ typedef struct {
   int h_start, h_end, v_start, v_end;
 } RestorationTileLimits;
 
+// Pre-materialized read-only stripe pixels for a single restoration unit.
+typedef struct {
+  // Caller-owned 32-byte-aligned backing storage of at least
+  // RESTORATION_STRIPE_BUF_SIZE(highbd) bytes, zero-initialized on allocation.
+  uint8_t *buf;
+  // Pixel offset (in uint8_t or uint16_t units depending on highbd) from 'buf'
+  // to pixel (0, 0) of each stripe.
+  int stripe_off[RESTORATION_MAX_STRIPES_IN_RU];
+  // Height in pixels of each stripe.
+  int stripe_h[RESTORATION_MAX_STRIPES_IN_RU];
+  int num_stripes;
+  RestorationTileLimits limits;
+} RestorationUnitStripeBuf;
+
 typedef void (*rest_unit_visitor_t)(const RestorationTileLimits *limits,
                                     int rest_unit_idx, void *priv,
                                     int32_t *tmpbuf,
@@ -391,6 +433,58 @@ void av1_loop_restoration_filter_unit(
     int plane_w, int plane_h, int ss_x, int ss_y, int highbd, int bit_depth,
     uint8_t *data8, int stride, uint8_t *dst8, int dst_stride, int32_t *tmpbuf,
     int optimized_lr, struct aom_internal_error_info *error_info);
+
+/*!\brief Prepare read-only stripe buffers for a single restoration unit.
+ *
+ * \ingroup in_loop_restoration
+ * Materializes each processing stripe of the restoration unit together with its
+ * vertical and horizontal stripe boundary context into \c sbuf->buf without
+ * modifying \c data8. The prepared \c sbuf can be reused across repeated trial
+ * filter calls via \ref av1_loop_restoration_filter_unit_from_stripes.
+ *
+ * \param[in]       limits        Limits of the unit
+ * \param[in]       rsb           Deblocked pixels to use for stripe boundaries
+ * \param[in]       plane_w       Width of the current plane
+ * \param[in]       plane_h       Height of the current plane
+ * \param[in]       ss_y          Vertical subsampling for plane
+ * \param[in]       highbd        Whether high bitdepth pipeline is used
+ * \param[in]       data8         Read-only frame data (top-left of frame)
+ * \param[in]       stride        Stride of \c data8
+ * \param[in]       optimized_lr  Whether to use fast optimized Loop Restoration
+ * \param[in,out]   sbuf          Pre-allocated stripe buffer to populate
+ */
+void av1_lr_prepare_ru_stripes(const RestorationTileLimits *limits,
+                               const RestorationStripeBoundaries *rsb,
+                               int plane_w, int plane_h, int ss_y, int highbd,
+                               const uint8_t *data8, int stride,
+                               int optimized_lr,
+                               RestorationUnitStripeBuf *sbuf);
+
+/*!\brief Apply loop restoration filter to a unit from pre-prepared stripes.
+ *
+ * \ingroup in_loop_restoration
+ * Produces bit-exact output matching \ref av1_loop_restoration_filter_unit,
+ * reading from pre-materialized read-only stripes in \c sbuf rather than
+ * mutating the frame buffer in place.
+ *
+ * \param[in]       limits        Limits of the unit
+ * \param[in]       rui           Restoration filter parameters for this unit
+ * \param[in]       sbuf          Stripe buffer populated by
+ *                                \ref av1_lr_prepare_ru_stripes
+ * \param[in]       ss_x          Horizontal subsampling for plane
+ * \param[in]       highbd        Whether high bitdepth pipeline is used
+ * \param[in]       bit_depth     Bit-depth of the video
+ * \param[out]      dst8          Destination frame buffer (top-left of frame)
+ * \param[in]       dst_stride    Stride of \c dst8
+ * \param[in]       tmpbuf        Scratch buffer for sgrproj (>=
+ *                                SGRPROJ_TMPBUF_SIZE bytes)
+ * \param[in,out]   error_info    Error info for reporting errors
+ */
+void av1_loop_restoration_filter_unit_from_stripes(
+    const RestorationTileLimits *limits, const RestorationUnitInfo *rui,
+    const RestorationUnitStripeBuf *sbuf, int ss_x, int highbd, int bit_depth,
+    uint8_t *dst8, int dst_stride, int32_t *tmpbuf,
+    struct aom_internal_error_info *error_info);
 
 /*!\brief Function for applying loop restoration filter to a frame
  *

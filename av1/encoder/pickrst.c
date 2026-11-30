@@ -121,7 +121,7 @@ typedef struct {
   // Speed features
   const LOOP_FILTER_SPEED_FEATURES *lpf_sf;
 
-  uint8_t *dgd_buffer;
+  const uint8_t *dgd_buffer;
   int dgd_stride;
   const uint8_t *src_buffer;
   int src_stride;
@@ -157,6 +157,14 @@ typedef struct {
   // call of Wiener filter.
   int16_t *dgd_avg;
   int16_t *src_avg;
+
+  // Pre-materialized read-only stripe buffer for the current restoration unit,
+  // avoiding in-place mutation of cm->cur_frame->buf during trial filtering.
+  RestorationUnitStripeBuf *stripe_buf;
+
+  // Scratch buffer for SGR filtering and error context.
+  int32_t *rst_tmpbuf;
+  struct aom_internal_error_info *error_info;
 } RestSearchCtxt;
 
 static inline void rsc_on_tile(void *priv) {
@@ -209,21 +217,27 @@ static int64_t try_restoration_unit(const RestSearchCtxt *rsc,
   const int plane = rsc->plane;
   const int is_uv = plane > 0;
   const RestorationInfo *rsi = &cm->rst_info[plane];
-  RestorationLineBuffers rlbs;
   const int bit_depth = cm->seq_params->bit_depth;
   const int highbd = cm->seq_params->use_highbitdepth;
+  const int ss_x = is_uv && cm->seq_params->subsampling_x;
+  const int ss_y = is_uv && cm->seq_params->subsampling_y;
 
   const YV12_BUFFER_CONFIG *fts = &cm->cur_frame->buf;
   // TODO(yunqing): For now, only use optimized LR filter in decoder. Can be
   // also used in encoder.
   const int optimized_lr = 0;
 
-  av1_loop_restoration_filter_unit(
-      limits, rui, &rsi->boundaries, &rlbs, rsc->plane_w, rsc->plane_h,
-      is_uv && cm->seq_params->subsampling_x,
-      is_uv && cm->seq_params->subsampling_y, highbd, bit_depth,
-      fts->buffers[plane], fts->strides[is_uv], rsc->dst->buffers[plane],
-      rsc->dst->strides[is_uv], cm->rst_tmpbuf, optimized_lr, cm->error);
+  if (rsc->stripe_buf->num_stripes == 0) {
+    av1_lr_prepare_ru_stripes(limits, &rsi->boundaries, rsc->plane_w,
+                              rsc->plane_h, ss_y, highbd, fts->buffers[plane],
+                              fts->strides[is_uv], optimized_lr,
+                              rsc->stripe_buf);
+  }
+
+  av1_loop_restoration_filter_unit_from_stripes(
+      limits, rui, rsc->stripe_buf, ss_x, highbd, bit_depth,
+      rsc->dst->buffers[plane], rsc->dst->strides[is_uv], rsc->rst_tmpbuf,
+      rsc->error_info);
 
   return sse_restoration_unit(limits, rsc->src, rsc->dst, plane, highbd);
 }
@@ -919,7 +933,7 @@ static inline void search_sgrproj(const RestorationTileLimits *limits,
     return;
   }
 
-  uint8_t *dgd_start =
+  const uint8_t *dgd_start =
       rsc->dgd_buffer + limits->v_start * rsc->dgd_stride + limits->h_start;
   const uint8_t *src_start =
       rsc->src_buffer + limits->v_start * rsc->src_stride + limits->h_start;
@@ -1942,11 +1956,12 @@ static void restoration_search(AV1_COMMON *cm, int plane, RestSearchCtxt *rsc,
               const int unit_idx = rrow * rsi->horz_units + rcol;
 
               rsc->skip_sgr_eval = 0;
+              rsc->stripe_buf->num_stripes = 0;
               for (RestorationType r = RESTORE_NONE; r < num_rtypes; r++) {
                 if (disable_lr_filter[r]) continue;
 
-                funs[r](&limits, unit_idx, rsc, rsc->cm->rst_tmpbuf, NULL,
-                        cm->error);
+                funs[r](&limits, unit_idx, rsc, rsc->rst_tmpbuf, NULL,
+                        rsc->error_info);
               }
             }
           }
@@ -2084,6 +2099,24 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
                        "Failed to allocate trial restored frame buffer");
 
   RestSearchCtxt rsc;
+  rsc.rst_tmpbuf = cm->rst_tmpbuf;
+  rsc.error_info = cm->error;
+
+  // Allocate read-only per-RU stripe buffer for trial restoration filtering so
+  // cm->cur_frame->buf is never mutated in place. Zero-initialized once per
+  // frame to keep SIMD padding lanes defined.
+  RestorationUnitStripeBuf ru_stripe_buf;
+  ru_stripe_buf.buf = NULL;
+  ru_stripe_buf.num_stripes = 0;
+  if (!lpf_sf->disable_wiener_filter || !lpf_sf->disable_sgr_filter) {
+    const size_t stripe_buf_size = RESTORATION_STRIPE_BUF_SIZE(highbd);
+    aom_free(cpi->pick_lr_ctxt.stripe_buf);
+    CHECK_MEM_ERROR(cm, cpi->pick_lr_ctxt.stripe_buf,
+                    (uint8_t *)aom_memalign(32, stripe_buf_size));
+    memset(cpi->pick_lr_ctxt.stripe_buf, 0, stripe_buf_size);
+    ru_stripe_buf.buf = cpi->pick_lr_ctxt.stripe_buf;
+  }
+  rsc.stripe_buf = &ru_stripe_buf;
 
   // The buffers 'src_avg' and 'dgd_avg' are used to compute H and M buffers.
   // These buffers are only required for the AVX2 and NEON implementations of
@@ -2256,6 +2289,8 @@ void av1_pick_filter_restoration(const YV12_BUFFER_CONFIG *src, AV1_COMP *cpi) {
     cpi->pick_lr_ctxt.dgd_avg = NULL;
   }
 #endif
+  aom_free(cpi->pick_lr_ctxt.stripe_buf);
+  cpi->pick_lr_ctxt.stripe_buf = NULL;
   for (int plane = 0; plane < num_planes; plane++) {
     aom_free(cpi->pick_lr_ctxt.rusi[plane]);
     cpi->pick_lr_ctxt.rusi[plane] = NULL;
