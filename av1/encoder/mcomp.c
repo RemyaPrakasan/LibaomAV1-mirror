@@ -1898,7 +1898,15 @@ int av1_full_pixel_search(const FULLPEL_MV start_mv,
     }
   }
 
-  if (ms_params->sdf != ms_params->vfp->sdf) {
+  // full_pixel_diamond() uses compound SAD (sdaf/msdf) rather than
+  // ms_params->sdf when second_pred is set (and cost_list is NULL, so
+  // calc_int_sad_list() is not called). Skip the downsampled-SAD discrepancy
+  // check and redundant search rerun in that case.
+  const bool used_compound_sad_only =
+      ms_params->ms_buffers.second_pred != NULL && cost_list == NULL &&
+      (search_method == NSTEP || search_method == NSTEP_8PT ||
+       search_method == DIAMOND || search_method == CLAMPED_DIAMOND);
+  if (ms_params->sdf != ms_params->vfp->sdf && !used_compound_sad_only) {
     // If we are skipping rows when we perform the motion search, we need to
     // check the quality of skipping. If it's bad, then we run mesh search with
     // skip row features off.
