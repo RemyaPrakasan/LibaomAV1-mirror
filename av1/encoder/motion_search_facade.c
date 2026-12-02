@@ -884,8 +884,9 @@ int av1_compound_single_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
   // Make motion search params
   FULLPEL_MOTION_SEARCH_PARAMS full_ms_params;
   FULLPEL_MV_STATS best_mv_stats;
+  const MV_SPEED_FEATURES *mv_sf = &cpi->sf.mv_sf;
   const SEARCH_METHODS search_method =
-      av1_get_default_mv_search_method(x, &cpi->sf.mv_sf, bsize);
+      av1_get_default_mv_search_method(x, mv_sf, bsize);
   const search_site_config *src_search_sites =
       av1_get_search_site_config(cpi, x, search_method);
   // Use the mv result from the single mode as mv predictor.
@@ -899,8 +900,15 @@ int av1_compound_single_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
                            mask_stride, ref_idx);
 
   // Small-range full-pixel motion search.
-  bestsme = av1_full_pixel_search(start_fullmv, &full_ms_params, 5, NULL,
-                                  &best_mv.as_fullmv, &best_mv_stats, NULL);
+  const bool use_refining_search =
+      mv_sf->disable_extensive_joint_motion_search >= 2 && has_second_ref(mbmi);
+  if (use_refining_search) {
+    bestsme = av1_refining_search_8p_c(&full_ms_params, start_fullmv,
+                                       &best_mv.as_fullmv);
+  } else {
+    bestsme = av1_full_pixel_search(start_fullmv, &full_ms_params, 5, NULL,
+                                    &best_mv.as_fullmv, &best_mv_stats, NULL);
+  }
 
   if (scaled_ref_frame) {
     // Swap back the original buffers for subpel motion search for the 0th slot.
@@ -931,9 +939,11 @@ int av1_compound_single_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
     ms_params.forced_stop = EIGHTH_PEL;
     MV start_mv = get_mv_from_fullmv(&best_mv.as_fullmv);
     assert(av1_is_subpelmv_in_range(&ms_params.mv_limits, start_mv));
+    const FULLPEL_MV_STATS *const start_mv_stats =
+        use_refining_search ? NULL : &best_mv_stats;
     bestsme =
         cpi->mv_search_params.find_fractional_mv_step[SUBPEL_SEARCH_COMPOUND](
-            xd, cm, &ms_params, start_mv, &best_mv_stats, &best_mv.as_mv, &dis,
+            xd, cm, &ms_params, start_mv, start_mv_stats, &best_mv.as_mv, &dis,
             &sse, NULL);
   }
 

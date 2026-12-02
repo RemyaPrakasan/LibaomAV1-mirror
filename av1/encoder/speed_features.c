@@ -1396,6 +1396,7 @@ static void set_good_speed_features_framesize_independent(
     sf->mv_sf.simple_motion_subpel_force_stop = QUARTER_PEL;
     sf->mv_sf.subpel_iters_per_step = 1;
     sf->mv_sf.reduce_search_range = 1;
+    sf->mv_sf.disable_extensive_joint_motion_search = 2;
     if (cm->current_frame.pyramid_level > 3) {
       sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_SINGLE] = SUBPEL_TREE_PRUNED;
     }

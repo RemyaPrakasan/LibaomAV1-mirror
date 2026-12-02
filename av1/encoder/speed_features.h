@@ -1066,7 +1066,13 @@ typedef struct MV_SPEED_FEATURES {
   //    start MV and tested only for the final MV.
   int use_downsampled_sad;
 
-  // Enable/disable extensive joint motion search.
+  // Enable/disable extensive full-pixel motion search in compound modes.
+  // 0: Enabled for all compound motion searches.
+  // 1: Use av1_refining_search_8p_c() instead of av1_full_pixel_search() in
+  //    av1_joint_motion_search().
+  // 2: In addition to 1, use av1_refining_search_8p_c() instead of
+  //    av1_full_pixel_search() in av1_compound_single_motion_search() for
+  //    inter-inter compound modes.
   int disable_extensive_joint_motion_search;
 
   // Enable second best mv check in joint mv search.
