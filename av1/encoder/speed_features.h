@@ -1270,6 +1270,11 @@ typedef struct INTER_MODE_SPEED_FEATURES {
   // Enable/disable ME for interinter wedge search.
   int disable_interinter_wedge_newmv_search;
 
+  // Disable MV refinement for extended NEWMV compound modes (NEAREST_NEWMV,
+  // NEW_NEARESTMV, NEAR_NEWMV, NEW_NEARMV) in COMPOUND_AVERAGE and
+  // COMPOUND_DISTWTD.
+  int disable_ext_newmv_comp_refinement;
+
   // Decide when and how to use joint_comp.
   DIST_WTD_COMP_FLAG use_dist_wtd_comp_flag;
 

@@ -1419,6 +1419,7 @@ static void set_good_speed_features_framesize_independent(
     sf->inter_sf.alt_ref_search_fp = 1;
     sf->inter_sf.prune_single_ref = boosted ? 1 : 2;
     sf->inter_sf.skip_interintra_using_top_smooth_rd_lvl = 2;
+    sf->inter_sf.disable_ext_newmv_comp_refinement = 1;
 
     sf->interp_sf.adaptive_interp_filter_search = 1;
 
@@ -2751,6 +2752,7 @@ static inline void init_inter_sf(INTER_MODE_SPEED_FEATURES *inter_sf) {
   inter_sf->prune_mode_search_simple_translation = 0;
   inter_sf->prune_comp_type_by_comp_avg = 0;
   inter_sf->disable_interinter_wedge_newmv_search = 0;
+  inter_sf->disable_ext_newmv_comp_refinement = 0;
   inter_sf->fast_interintra_wedge_search = 0;
   inter_sf->prune_comp_type_by_model_rd = 0;
   inter_sf->perform_best_rd_based_gating_for_chroma = 0;

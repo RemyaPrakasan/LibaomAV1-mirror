@@ -1387,9 +1387,13 @@ int av1_compound_type_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
     // Derive the flags to indicate enabling/disabling of MV refinement process.
     const int enable_fast_compound_mode_search =
         cpi->sf.inter_sf.enable_fast_compound_mode_search;
+    const bool is_ext_newmv_mode =
+        this_mode >= NEAREST_NEWMV && this_mode <= NEW_NEARMV;
     const bool skip_mv_refinement_for_avg_distwtd =
         enable_fast_compound_mode_search == 3 ||
-        (enable_fast_compound_mode_search == 2 && (this_mode != NEW_NEWMV));
+        (enable_fast_compound_mode_search == 2 && (this_mode != NEW_NEWMV)) ||
+        (cpi->sf.inter_sf.disable_ext_newmv_comp_refinement &&
+         is_ext_newmv_mode);
 
     // Case COMPOUND_AVERAGE and COMPOUND_DISTWTD
     if (cur_type < COMPOUND_WEDGE) {
