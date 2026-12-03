@@ -644,6 +644,8 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
   uint8_t *second_pred = get_buf_by_bd(xd, second_pred16);
 
   int_mv best_mv, second_best_mv;
+  int_mv last_other_mv[2] = { { INVALID_MV }, { INVALID_MV } };
+  FULLPEL_MV last_start_fullmv[2] = { { 0, 0 }, { 0, 0 } };
 
   // Allow joint search multiple times iteratively for each reference frame
   // and break out of the search loop if it couldn't find a better mv.
@@ -667,6 +669,13 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
       }
     }
     const FULLPEL_MV start_fullmv = get_fullmv_from_mv(&cur_mv[id].as_mv);
+    if (ite >= 2 && cur_mv[!id].as_int == last_other_mv[id].as_int &&
+        start_fullmv.row == last_start_fullmv[id].row &&
+        start_fullmv.col == last_start_fullmv[id].col) {
+      break;
+    }
+    last_other_mv[id] = cur_mv[!id];
+    last_start_fullmv[id] = start_fullmv;
     for (ref = 0; ref < 2; ++ref) {
       // Swap out the reference frame for a version that's been scaled to
       // match the resolution of the current frame, allowing the existing

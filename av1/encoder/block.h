@@ -311,6 +311,14 @@ typedef struct {
   int comp_rs2[COMPOUND_TYPES];
   //! Motion vector for each predictor.
   int_mv mv[2];
+  //! Post-refinement motion vector for COMPOUND_AVERAGE.
+  int_mv comp_avg_mv[2];
+  //! Reference MV predictor used for COMPOUND_AVERAGE refinement.
+  int_mv comp_avg_ref_mv[2];
+  //! Cached luma SSE for COMPOUND_AVERAGE predictor (-1 if not computed).
+  int64_t comp_avg_sse_y;
+  //! Whether COMPOUND_AVERAGE ME and skip-RD check completed for this entry.
+  uint8_t comp_avg_eval_done;
   //! Ref frame for each predictor.
   MV_REFERENCE_FRAME ref_frames[2];
   //! Current prediction mode.

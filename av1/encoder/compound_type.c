@@ -11,6 +11,7 @@
 
 #include "av1/common/pred_common.h"
 #include "av1/encoder/compound_type.h"
+#include "av1/encoder/encodemv.h"
 #include "av1/encoder/encoder_alloc.h"
 #include "av1/encoder/model_rd.h"
 #include "av1/encoder/motion_search_facade.h"
@@ -97,6 +98,7 @@ static inline int find_comp_rd_in_stats(const AV1_COMP *const cpi,
                                         int64_t *comp_model_dist, int *comp_rs2,
                                         int *match_index) {
   for (int j = 0; j < x->comp_rd_stats_idx; ++j) {
+    if (x->comp_rd_stats[j].comp_avg_eval_done == 2) continue;
     if (is_comp_rd_match(cpi, x, &x->comp_rd_stats[j], mbmi, comp_rate,
                          comp_dist, comp_model_rate, comp_model_dist,
                          comp_rs2)) {
@@ -105,6 +107,76 @@ static inline int find_comp_rd_in_stats(const AV1_COMP *const cpi,
     }
   }
   return 0;  // no match result found
+}
+
+// Finds a previously evaluated COMPOUND_AVERAGE entry with identical starting
+// MVs, references, refinement direction, and (for NEWMV directions) identical
+// ref_mv predictor so post-refinement MVs, luma SSE, and estimated transform
+// RD can be reused bit-exactly without re-running compound ME or transform
+// search.
+static inline int find_comp_avg_mv_match(const MACROBLOCK *const x,
+                                         const MB_MODE_INFO *const mbmi,
+                                         const int_mv *const cur_ref_mv,
+                                         int_mv *out_mv, int *out_rate_mv) {
+  const MACROBLOCKD *const xd = &x->e_mbd;
+  const PREDICTION_MODE this_mode = mbmi->mode;
+  const bool newmv_ref0 = (compound_ref0_mode(this_mode) == NEWMV);
+  const bool newmv_ref1 = (compound_ref1_mode(this_mode) == NEWMV);
+
+  for (int j = 0; j < x->comp_rd_stats_idx; ++j) {
+    const COMP_RD_STATS *const st = &x->comp_rd_stats[j];
+    if (!st->comp_avg_eval_done) continue;
+    if (st->filter.as_int != mbmi->interp_filters.as_int) continue;
+    if ((compound_ref0_mode(st->mode) == NEWMV) != newmv_ref0 ||
+        (compound_ref1_mode(st->mode) == NEWMV) != newmv_ref1) {
+      continue;
+    }
+    if (newmv_ref0 && st->comp_avg_ref_mv[0].as_int != cur_ref_mv[0].as_int)
+      continue;
+    if (newmv_ref1 && st->comp_avg_ref_mv[1].as_int != cur_ref_mv[1].as_int)
+      continue;
+
+    bool match = true;
+    for (int i = 0; i < 2; ++i) {
+      if (st->ref_frames[i] != mbmi->ref_frame[i] ||
+          st->mv[i].as_int != mbmi->mv[i].as_int) {
+        match = false;
+        break;
+      }
+      const WarpedMotionParams *const wm =
+          &xd->global_motion[mbmi->ref_frame[i]];
+      if (is_global_mv_block(mbmi, wm->wmtype) != st->is_global[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (!match) continue;
+
+    if (newmv_ref0 && newmv_ref1) {
+      *out_rate_mv = av1_mv_bit_cost(&st->comp_avg_mv[0].as_mv,
+                                     &cur_ref_mv[0].as_mv,
+                                     x->mv_costs->nmv_joint_cost,
+                                     x->mv_costs->mv_cost_stack,
+                                     MV_COST_WEIGHT) +
+                     av1_mv_bit_cost(&st->comp_avg_mv[1].as_mv,
+                                     &cur_ref_mv[1].as_mv,
+                                     x->mv_costs->nmv_joint_cost,
+                                     x->mv_costs->mv_cost_stack,
+                                     MV_COST_WEIGHT);
+    } else if (newmv_ref0 || newmv_ref1) {
+      const int which = newmv_ref1 ? 1 : 0;
+      *out_rate_mv = av1_mv_bit_cost(&st->comp_avg_mv[which].as_mv,
+                                     &cur_ref_mv[which].as_mv,
+                                     x->mv_costs->nmv_joint_cost,
+                                     x->mv_costs->mv_cost_stack,
+                                     MV_COST_WEIGHT);
+    }
+
+    out_mv[0].as_int = st->comp_avg_mv[0].as_int;
+    out_mv[1].as_int = st->comp_avg_mv[1].as_int;
+    return j;
+  }
+  return -1;
 }
 
 static inline bool enable_wedge_search(
@@ -1048,7 +1120,9 @@ static inline void update_mask_best_mv(const MB_MODE_INFO *const mbmi,
 static inline void save_comp_rd_search_stat(
     MACROBLOCK *x, const MB_MODE_INFO *const mbmi, const int32_t *comp_rate,
     const int64_t *comp_dist, const int32_t *comp_model_rate,
-    const int64_t *comp_model_dist, const int_mv *cur_mv, const int *comp_rs2) {
+    const int64_t *comp_model_dist, const int_mv *cur_mv,
+    const int_mv *comp_avg_mv, const int_mv *comp_avg_ref_mv,
+    int64_t comp_avg_sse_y, uint8_t comp_avg_eval_done, const int *comp_rs2) {
   const int offset = x->comp_rd_stats_idx;
   if (offset < MAX_COMP_RD_STATS) {
     COMP_RD_STATS *const rd_stats = x->comp_rd_stats + offset;
@@ -1058,6 +1132,11 @@ static inline void save_comp_rd_search_stat(
     memcpy(rd_stats->model_dist, comp_model_dist, sizeof(rd_stats->model_dist));
     memcpy(rd_stats->comp_rs2, comp_rs2, sizeof(rd_stats->comp_rs2));
     memcpy(rd_stats->mv, cur_mv, sizeof(rd_stats->mv));
+    memcpy(rd_stats->comp_avg_mv, comp_avg_mv, sizeof(rd_stats->comp_avg_mv));
+    memcpy(rd_stats->comp_avg_ref_mv, comp_avg_ref_mv,
+           sizeof(rd_stats->comp_avg_ref_mv));
+    rd_stats->comp_avg_sse_y = comp_avg_sse_y;
+    rd_stats->comp_avg_eval_done = comp_avg_eval_done;
     memcpy(rd_stats->ref_frames, mbmi->ref_frame, sizeof(rd_stats->ref_frames));
     rd_stats->mode = mbmi->mode;
     rd_stats->filter = mbmi->interp_filters;
@@ -1111,11 +1190,12 @@ static inline int save_mask_search_results(const PREDICTION_MODE this_mode,
     return 0;
 }
 
-static inline int prune_mode_by_skip_rd(const AV1_COMP *const cpi,
-                                        MACROBLOCK *x, MACROBLOCKD *xd,
-                                        const BLOCK_SIZE bsize,
-                                        int64_t ref_skip_rd, int mode_rate) {
+static inline int prune_mode_by_skip_rd_with_sse(
+    const AV1_COMP *const cpi, MACROBLOCK *x, MACROBLOCKD *xd,
+    const BLOCK_SIZE bsize, int64_t ref_skip_rd, int mode_rate,
+    int64_t *out_sse_y) {
   int eval_txfm = 1;
+  if (out_sse_y != NULL) *out_sse_y = -1;
   const int txfm_rd_gate_level =
       get_txfm_rd_gate_level(cpi->common.seq_params->enable_masked_compound,
                              cpi->sf.inter_sf.txfm_rd_gate_level, bsize,
@@ -1123,11 +1203,42 @@ static inline int prune_mode_by_skip_rd(const AV1_COMP *const cpi,
   // Check if the mode is good enough based on skip rd
   if (txfm_rd_gate_level) {
     int64_t sse_y = compute_sse_plane(cpi, x, xd, PLANE_TYPE_Y, bsize);
+    if (out_sse_y != NULL) *out_sse_y = sse_y;
     int64_t skip_rd = RDCOST(x->rdmult, mode_rate, (sse_y << 4));
     eval_txfm =
         check_txfm_eval(x, bsize, ref_skip_rd, skip_rd, txfm_rd_gate_level, 1);
   }
   return eval_txfm;
+}
+
+static inline int prune_mode_by_skip_rd(const AV1_COMP *const cpi,
+                                        MACROBLOCK *x, MACROBLOCKD *xd,
+                                        const BLOCK_SIZE bsize,
+                                        int64_t ref_skip_rd, int mode_rate) {
+  return prune_mode_by_skip_rd_with_sse(cpi, x, xd, bsize, ref_skip_rd,
+                                        mode_rate, NULL);
+}
+
+static inline void compute_comp_avg_model_rd(
+    const AV1_COMP *const cpi, MACROBLOCK *x, MACROBLOCKD *xd,
+    const BLOCK_SIZE bsize, int64_t *sse_y, int valid_type_count,
+    int *rate_sum, int64_t *dist_sum) {
+  const int ref = xd->mi[0]->ref_frame[0];
+  if (*sse_y < 0) {
+    *sse_y = compute_sse_plane(cpi, x, xd, PLANE_TYPE_Y, bsize);
+  }
+  x->pred_sse[ref] = (unsigned int)AOMMIN(*sse_y, UINT_MAX);
+  if (valid_type_count <= 1 || !cpi->sf.inter_sf.prune_comp_type_by_model_rd) {
+    *rate_sum = INT_MAX;
+    *dist_sum = INT64_MAX;
+    return;
+  }
+  int vis_w, vis_h;
+  get_visible_dimensions(x, 0, bsize, 0, 0, block_size_wide[bsize],
+                         block_size_high[bsize], /*clip_dims=*/true, &vis_w,
+                         &vis_h);
+  model_rd_sse_fn[MODELRD_TYPE_MASKED_COMPOUND](
+      cpi, x, bsize, 0, *sse_y, vis_w * vis_h, rate_sum, dist_sum);
 }
 
 static int64_t masked_compound_type_rd(
@@ -1326,6 +1437,14 @@ int av1_compound_type_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
   const int match_found =
       find_comp_rd_in_stats(cpi, x, mbmi, comp_rate, comp_dist, comp_model_rate,
                             comp_model_dist, comp_rs2, &match_index);
+  const int_mv cur_ref_mv[2] = { av1_get_ref_mv(x, 0), av1_get_ref_mv(x, 1) };
+  int_mv comp_avg_mv[2] = { cur_mv[0], cur_mv[1] };
+  int_mv cached_comp_avg_mv[2] = { cur_mv[0], cur_mv[1] };
+  int cached_comp_avg_rate_mv = *rate_mv;
+  int64_t comp_avg_sse_y = -1;
+  uint8_t comp_avg_eval_done = 0;
+  const int comp_avg_match_idx = find_comp_avg_mv_match(
+      x, mbmi, cur_ref_mv, cached_comp_avg_mv, &cached_comp_avg_rate_mv);
   best_mv[0].as_int = cur_mv[0].as_int;
   best_mv[1].as_int = cur_mv[1].as_int;
   *rd = INT64_MAX;
@@ -1395,8 +1514,7 @@ int av1_compound_type_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
     if (cur_type < COMPOUND_WEDGE) {
       if (skip_mv_refinement_for_avg_distwtd) {
         int rate_sum;
-        uint8_t tmp_skip_txfm_sb;
-        int64_t dist_sum, tmp_skip_sse_sb;
+        int64_t dist_sum;
 
         // Reuse data if matching record is found
         if (comp_rate[cur_type] == INT_MAX) {
@@ -1407,8 +1525,9 @@ int av1_compound_type_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
           RD_STATS est_rd_stats;
           const int64_t tmp_rd_thresh = AOMMIN(*rd, rd_thresh) - mode_rd;
           int64_t est_rd = INT64_MAX;
-          int eval_txfm = prune_mode_by_skip_rd(cpi, x, xd, bsize, ref_skip_rd,
-                                                rs2 + *rate_mv);
+          int64_t sse_y = -1;
+          int eval_txfm = prune_mode_by_skip_rd_with_sse(
+              cpi, x, xd, bsize, ref_skip_rd, rs2 + *rate_mv, &sse_y);
           // Evaluate further if skip rd is low enough
           if (eval_txfm) {
             est_rd = estimate_yrd_for_sb(cpi, bsize, x, tmp_rd_thresh,
@@ -1417,68 +1536,178 @@ int av1_compound_type_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
           if (est_rd != INT64_MAX) {
             best_rd_cur = RDCOST(x->rdmult, rs2 + *rate_mv + est_rd_stats.rate,
                                  est_rd_stats.dist);
-            model_rd_sb_fn[MODELRD_TYPE_MASKED_COMPOUND](
-                cpi, bsize, x, xd, 0, 0, &rate_sum, &dist_sum,
-                &tmp_skip_txfm_sb, &tmp_skip_sse_sb, NULL, NULL, NULL);
-            comp_model_rd_cur =
-                RDCOST(x->rdmult, rs2 + *rate_mv + rate_sum, dist_sum);
+            compute_comp_avg_model_rd(cpi, x, xd, bsize, &sse_y,
+                                      valid_type_count, &rate_sum, &dist_sum);
+            if (rate_sum != INT_MAX) {
+              comp_model_rd_cur =
+                  RDCOST(x->rdmult, rs2 + *rate_mv + rate_sum, dist_sum);
+            }
             // Backup rate and distortion for future reuse
             backup_stats(cur_type, comp_rate, comp_dist, comp_model_rate,
                          comp_model_dist, rate_sum, dist_sum, &est_rd_stats,
                          comp_rs2, rs2);
           }
+          if (cur_type == COMPOUND_AVERAGE) comp_avg_sse_y = sse_y;
         } else {
           // Calculate RD cost based on stored stats
           assert(comp_dist[cur_type] != INT64_MAX);
           best_rd_cur = RDCOST(x->rdmult, rs2 + *rate_mv + comp_rate[cur_type],
                                comp_dist[cur_type]);
           // Recalculate model rdcost with the updated rate
-          comp_model_rd_cur =
-              RDCOST(x->rdmult, rs2 + *rate_mv + comp_model_rate[cur_type],
-                     comp_model_dist[cur_type]);
+          if (comp_model_rate[cur_type] != INT_MAX) {
+            comp_model_rd_cur =
+                RDCOST(x->rdmult, rs2 + *rate_mv + comp_model_rate[cur_type],
+                       comp_model_dist[cur_type]);
+          }
         }
       } else {
-        tmp_rate_mv = *rate_mv;
-        if (have_newmv_in_inter_mode(this_mode)) {
-          if (cur_type == COMPOUND_DISTWTD) {
-            InterPredParams inter_pred_params;
-            av1_dist_wtd_comp_weight_assign(
-                &cpi->common, mbmi, &inter_pred_params.conv_params.fwd_offset,
-                &inter_pred_params.conv_params.bck_offset,
-                &inter_pred_params.conv_params.use_dist_wtd_comp_avg, 1);
-            int mask_value = inter_pred_params.conv_params.fwd_offset * 4;
-            memset(xd->seg_mask, mask_value,
-                   sizeof(xd->seg_mask[0]) * 2 * MAX_SB_SQUARE);
+        const int skip_lvl =
+            cpi->sf.inter_sf.skip_cmp_using_top_cmp_avg_est_rd_lvl;
+        const int64_t top_rd_cut =
+            (cur_type == COMPOUND_AVERAGE && skip_lvl > 0 &&
+             ref_best_rd != INT64_MAX)
+                ? x->top_comp_avg_est_rd[num_comp_mode_skip_cand[skip_lvl - 1] -
+                                         1]
+                : INT64_MAX;
+        bool handled_by_cache = false;
+        if (cur_type == COMPOUND_AVERAGE && comp_avg_match_idx >= 0) {
+          const COMP_RD_STATS *const st = &x->comp_rd_stats[comp_avg_match_idx];
+          const int txfm_rd_gate_level = get_txfm_rd_gate_level(
+              cpi->common.seq_params->enable_masked_compound,
+              cpi->sf.inter_sf.txfm_rd_gate_level, bsize,
+              TX_SEARCH_COMP_TYPE_MODE, /*eval_motion_mode=*/0);
+          int eval_txfm = 1;
+          bool gate_checked = true;
+          if (txfm_rd_gate_level) {
+            if (st->comp_avg_sse_y >= 0) {
+              const int64_t skip_rd =
+                  RDCOST(x->rdmult, rs2 + *rate_mv, st->comp_avg_sse_y << 4);
+              eval_txfm = check_txfm_eval(x, bsize, ref_skip_rd, skip_rd,
+                                          txfm_rd_gate_level, 1);
+            } else {
+              gate_checked = false;
+            }
           }
-          tmp_rate_mv = av1_interinter_compound_motion_search(cpi, x, cur_mv,
-                                                              bsize, this_mode);
+          if (gate_checked && !eval_txfm) {
+            handled_by_cache = true;
+            mbmi->mv[0].as_int = cached_comp_avg_mv[0].as_int;
+            mbmi->mv[1].as_int = cached_comp_avg_mv[1].as_int;
+            tmp_rate_mv = cached_comp_avg_rate_mv;
+          } else if (gate_checked && st->rate[COMPOUND_AVERAGE] != INT_MAX) {
+            const int64_t cand_rd = RDCOST(
+                x->rdmult,
+                rs2 + cached_comp_avg_rate_mv + st->rate[COMPOUND_AVERAGE],
+                st->dist[COMPOUND_AVERAGE]);
+            const bool will_prune =
+                (top_rd_cut != INT64_MAX && cand_rd > top_rd_cut);
+            if (will_prune || st->comp_avg_sse_y >= 0) {
+              handled_by_cache = true;
+              mbmi->mv[0].as_int = cached_comp_avg_mv[0].as_int;
+              mbmi->mv[1].as_int = cached_comp_avg_mv[1].as_int;
+              comp_avg_mv[0].as_int = cached_comp_avg_mv[0].as_int;
+              comp_avg_mv[1].as_int = cached_comp_avg_mv[1].as_int;
+              comp_avg_sse_y = st->comp_avg_sse_y;
+              tmp_rate_mv = cached_comp_avg_rate_mv;
+              best_rd_cur = cand_rd;
+              int rate_sum = st->model_rate[COMPOUND_AVERAGE];
+              int64_t dist_sum = st->model_dist[COMPOUND_AVERAGE];
+              if (!will_prune) {
+                x->pred_sse[mbmi->ref_frame[0]] =
+                    (unsigned int)AOMMIN(st->comp_avg_sse_y, UINT_MAX);
+                if (rate_sum == INT_MAX && valid_type_count > 1 &&
+                    cpi->sf.inter_sf.prune_comp_type_by_model_rd) {
+                  int vis_w, vis_h;
+                  get_visible_dimensions(x, 0, bsize, 0, 0,
+                                         block_size_wide[bsize],
+                                         block_size_high[bsize],
+                                         /*clip_dims=*/true, &vis_w, &vis_h);
+                  model_rd_sse_fn[MODELRD_TYPE_MASKED_COMPOUND](
+                      cpi, x, bsize, 0, st->comp_avg_sse_y, vis_w * vis_h,
+                      &rate_sum, &dist_sum);
+                }
+                if (rate_sum != INT_MAX) {
+                  comp_model_rd_cur =
+                      RDCOST(x->rdmult, rs2 + tmp_rate_mv + rate_sum, dist_sum);
+                }
+              }
+              comp_rate[COMPOUND_AVERAGE] = st->rate[COMPOUND_AVERAGE];
+              comp_dist[COMPOUND_AVERAGE] = st->dist[COMPOUND_AVERAGE];
+              comp_model_rate[COMPOUND_AVERAGE] = rate_sum;
+              comp_model_dist[COMPOUND_AVERAGE] = dist_sum;
+              comp_rs2[COMPOUND_AVERAGE] = rs2;
+            }
+          }
         }
-        av1_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst, bsize,
-                                      AOM_PLANE_Y, AOM_PLANE_Y);
-        if (cur_type == COMPOUND_AVERAGE) *is_luma_interp_done = 1;
+        if (!handled_by_cache) {
+          tmp_rate_mv = *rate_mv;
+          if (have_newmv_in_inter_mode(this_mode)) {
+            if (cur_type == COMPOUND_DISTWTD) {
+              InterPredParams inter_pred_params;
+              av1_dist_wtd_comp_weight_assign(
+                  &cpi->common, mbmi, &inter_pred_params.conv_params.fwd_offset,
+                  &inter_pred_params.conv_params.bck_offset,
+                  &inter_pred_params.conv_params.use_dist_wtd_comp_avg, 1);
+              int mask_value = inter_pred_params.conv_params.fwd_offset * 4;
+              memset(xd->seg_mask, mask_value,
+                     sizeof(xd->seg_mask[0]) * 2 * MAX_SB_SQUARE);
+            }
+            tmp_rate_mv = av1_interinter_compound_motion_search(
+                cpi, x, cur_mv, bsize, this_mode);
+          }
+          if (cur_type == COMPOUND_AVERAGE) {
+            comp_avg_mv[0].as_int = mbmi->mv[0].as_int;
+            comp_avg_mv[1].as_int = mbmi->mv[1].as_int;
+          }
+          const int64_t comp_mode_mv_rd =
+              RDCOST(x->rdmult, rs2 + tmp_rate_mv, 0);
+          if (top_rd_cut == INT64_MAX || comp_mode_mv_rd <= top_rd_cut) {
+            av1_enc_build_inter_predictor(cm, xd, mi_row, mi_col, orig_dst,
+                                          bsize, AOM_PLANE_Y, AOM_PLANE_Y);
+            if (cur_type == COMPOUND_AVERAGE) *is_luma_interp_done = 1;
 
-        int eval_txfm = prune_mode_by_skip_rd(cpi, x, xd, bsize, ref_skip_rd,
-                                              rs2 + *rate_mv);
-        int64_t est_rd = INT64_MAX;
-        RD_STATS est_rd_stats;
-        if (eval_txfm) {
-          est_rd = estimate_yrd_for_sb(cpi, bsize, x, INT64_MAX, &est_rd_stats);
-        }
-        if (est_rd != INT64_MAX) {
-          best_rd_cur = RDCOST(x->rdmult, rs2 + tmp_rate_mv + est_rd_stats.rate,
-                               est_rd_stats.dist);
-          int rate_sum;
-          uint8_t tmp_skip_txfm_sb;
-          int64_t dist_sum, tmp_skip_sse_sb;
-          model_rd_sb_fn[MODELRD_TYPE_MASKED_COMPOUND](
-              cpi, bsize, x, xd, 0, 0, &rate_sum, &dist_sum, &tmp_skip_txfm_sb,
-              &tmp_skip_sse_sb, NULL, NULL, NULL);
-          comp_model_rd_cur =
-              RDCOST(x->rdmult, rs2 + tmp_rate_mv + rate_sum, dist_sum);
-          // Backup rate and distortion for future reuse
-          backup_stats(cur_type, comp_rate, comp_dist, comp_model_rate,
-                       comp_model_dist, rate_sum, dist_sum, &est_rd_stats,
-                       comp_rs2, rs2);
+            int64_t sse_y = -1;
+            int eval_txfm = prune_mode_by_skip_rd_with_sse(
+                cpi, x, xd, bsize, ref_skip_rd, rs2 + *rate_mv, &sse_y);
+            int64_t est_rd = INT64_MAX;
+            RD_STATS est_rd_stats;
+            if (eval_txfm) {
+              const int64_t tmp_rd_thresh =
+                  (top_rd_cut != INT64_MAX) ? (top_rd_cut - comp_mode_mv_rd + 16)
+                                            : INT64_MAX;
+              est_rd = estimate_yrd_for_sb(cpi, bsize, x, tmp_rd_thresh,
+                                           &est_rd_stats);
+            }
+            if (est_rd != INT64_MAX) {
+              best_rd_cur = RDCOST(x->rdmult,
+                                   rs2 + tmp_rate_mv + est_rd_stats.rate,
+                                   est_rd_stats.dist);
+              int rate_sum = INT_MAX;
+              int64_t dist_sum = INT64_MAX;
+              const bool will_prune =
+                  (top_rd_cut != INT64_MAX && best_rd_cur > top_rd_cut);
+              if (!will_prune) {
+                compute_comp_avg_model_rd(cpi, x, xd, bsize, &sse_y,
+                                          valid_type_count, &rate_sum,
+                                          &dist_sum);
+                if (rate_sum != INT_MAX) {
+                  comp_model_rd_cur =
+                      RDCOST(x->rdmult, rs2 + tmp_rate_mv + rate_sum, dist_sum);
+                }
+              }
+              // Backup rate and distortion for future reuse
+              backup_stats(cur_type, comp_rate, comp_dist, comp_model_rate,
+                           comp_model_dist, rate_sum, dist_sum, &est_rd_stats,
+                           comp_rs2, rs2);
+              if (cur_type == COMPOUND_AVERAGE) {
+                comp_avg_sse_y = sse_y;
+                comp_avg_eval_done = 1;
+              }
+            } else if (cur_type == COMPOUND_AVERAGE && !eval_txfm &&
+                       sse_y >= 0) {
+              comp_avg_sse_y = sse_y;
+              comp_avg_eval_done = 1;
+            }
+          }
         }
       }
 
@@ -1765,6 +1994,12 @@ int av1_compound_type_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
       if (prune_comp_eval_using_comp_avg_est_rd(
               x->top_comp_avg_est_rd, best_rd_cur, ref_best_rd,
               skip_cmp_using_top_cmp_avg_est_rd_lvl)) {
+        if (comp_avg_match_idx < 0 && comp_avg_eval_done) {
+          save_comp_rd_search_stat(x, mbmi, comp_rate, comp_dist,
+                                   comp_model_rate, comp_model_dist, cur_mv,
+                                   comp_avg_mv, cur_ref_mv, comp_avg_sse_y, 2,
+                                   comp_rs2);
+        }
         *rd = INT64_MAX;
         restore_dst_buf(xd, *orig_dst, 1);
         return 0;
@@ -1792,8 +2027,9 @@ int av1_compound_type_rd(const AV1_COMP *const cpi, MACROBLOCK *x,
     args->cmp_mode[ref_frame] = mbmi->interinter_comp.type;
 
   restore_dst_buf(xd, *orig_dst, 1);
-  if (!match_found)
+  if (!match_found || (comp_avg_match_idx < 0 && comp_avg_eval_done))
     save_comp_rd_search_stat(x, mbmi, comp_rate, comp_dist, comp_model_rate,
-                             comp_model_dist, cur_mv, comp_rs2);
+                             comp_model_dist, cur_mv, comp_avg_mv, cur_ref_mv,
+                             comp_avg_sse_y, comp_avg_eval_done, comp_rs2);
   return best_type_stats.best_compmode_interinter_cost;
 }
