@@ -1449,11 +1449,18 @@ static void set_good_speed_features_framesize_independent(
     sf->winner_mode_sf.prune_winner_mode_eval_level =
         boosted ? 0 : (is_lf_frame ? 4 : 2);
     sf->mv_sf.prune_mesh_search = PRUNE_MESH_SEARCH_LVL_1;
+    const int mode_q = get_mode_q_level(cpi);
+    if (!boosted && mode_q <= 128) {
+      sf->mv_sf.fast_compound_fullpel_search = is_lf_frame ? 2 : 1;
+    }
     // Use faster motion search on non-reference leaf frames.
     if (is_lf_frame) {
       set_subpel_search_methods(sf->mv_sf.subpel_search_method,
                                 SUBPEL_TREE_PRUNED);
       sf->mv_sf.reduce_search_range_using_tpl = 2;
+      if (mode_q <= 128) {
+        sf->inter_sf.prune_joint_me_refine_iter = (mode_q <= 96) ? 2 : 1;
+      }
       if (get_mode_q_level(cpi) <= 96) {
         sf->mv_sf.warp_search_method = WARP_SEARCH_DIAMOND;
       }
@@ -2711,6 +2718,7 @@ static inline void init_mv_sf(MV_SPEED_FEATURES *mv_sf) {
   mv_sf->use_fullpel_costlist = 0;
   mv_sf->use_downsampled_sad = 0;
   mv_sf->disable_extensive_joint_motion_search = 0;
+  mv_sf->fast_compound_fullpel_search = 0;
   mv_sf->disable_second_mv = 0;
   mv_sf->skip_fullpel_search_using_startmv_refmv = 0;
   mv_sf->warp_search_method = WARP_SEARCH_SQUARE;
@@ -2764,6 +2772,7 @@ static inline void init_inter_sf(INTER_MODE_SPEED_FEATURES *inter_sf) {
   inter_sf->prune_inter_modes_if_skippable = 0;
   inter_sf->disable_masked_comp = 0;
   inter_sf->enable_fast_compound_mode_search = 0;
+  inter_sf->prune_joint_me_refine_iter = 0;
   inter_sf->reuse_mask_search_results = 0;
   inter_sf->enable_fast_wedge_mask_search = 0;
   inter_sf->inter_mode_txfm_breakout = 0;

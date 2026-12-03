@@ -644,6 +644,7 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
   uint8_t *second_pred = get_buf_by_bd(xd, second_pred16);
 
   int_mv best_mv, second_best_mv;
+  int iter0_mv_diff = INT_MAX;
 
   // Allow joint search multiple times iteratively for each reference frame
   // and break out of the search loop if it couldn't find a better mv.
@@ -729,8 +730,16 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
                                       &best_mv.as_fullmv, &best_mv_stats,
                                       &second_best_mv.as_fullmv);
     } else {
-      bestsme = av1_refining_search_8p_c(&full_ms_params, start_fullmv,
-                                         &best_mv.as_fullmv);
+      int max_refine_steps = SEARCH_RANGE_8P;
+      if (!use_subpel_mv_cost_none && mv_sf->fast_compound_fullpel_search > 0) {
+        if (ite >= 2) {
+          max_refine_steps = 2;
+        } else if (mv_sf->fast_compound_fullpel_search >= 2) {
+          max_refine_steps = 4;
+        }
+      }
+      bestsme = av1_refining_search_8p_with_range(
+          &full_ms_params, start_fullmv, &best_mv.as_fullmv, max_refine_steps);
       second_best_mv = best_mv;
     }
 
@@ -812,8 +821,19 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
       xd->block_ref_scale_factors[0] = orig_sf;
     }
     if (bestsme < last_besterr[id]) {
+      const int mv_diff =
+          AOMMAX(abs(best_mv.as_mv.row - cur_mv[id].as_mv.row),
+                 abs(best_mv.as_mv.col - cur_mv[id].as_mv.col));
       cur_mv[id] = best_mv;
       last_besterr[id] = bestsme;
+      if (ite == 0) iter0_mv_diff = mv_diff;
+      if (!use_subpel_mv_cost_none &&
+          cpi->sf.inter_sf.prune_joint_me_refine_iter == 1 && ite >= 1) {
+        if ((ite == 1 && mv_diff <= 2 && iter0_mv_diff <= 4) ||
+            (ite >= 2 && mv_diff <= 2)) {
+          break;
+        }
+      }
     } else {
       break;
     }
@@ -884,8 +904,15 @@ int av1_compound_single_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
   // Make motion search params
   FULLPEL_MOTION_SEARCH_PARAMS full_ms_params;
   FULLPEL_MV_STATS best_mv_stats;
-  const SEARCH_METHODS search_method =
+  SEARCH_METHODS search_method =
       av1_get_default_mv_search_method(x, &cpi->sf.mv_sf, bsize);
+  int step_param = 5;
+  if (has_second_ref(mbmi) && cpi->sf.mv_sf.fast_compound_fullpel_search > 0) {
+    if (search_method == NSTEP || search_method == NSTEP_8PT) {
+      search_method = DIAMOND;
+    }
+    step_param = (cpi->sf.mv_sf.fast_compound_fullpel_search >= 2) ? 8 : 7;
+  }
   const search_site_config *src_search_sites =
       av1_get_search_site_config(cpi, x, search_method);
   // Use the mv result from the single mode as mv predictor.
@@ -899,8 +926,9 @@ int av1_compound_single_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
                            mask_stride, ref_idx);
 
   // Small-range full-pixel motion search.
-  bestsme = av1_full_pixel_search(start_fullmv, &full_ms_params, 5, NULL,
-                                  &best_mv.as_fullmv, &best_mv_stats, NULL);
+  bestsme =
+      av1_full_pixel_search(start_fullmv, &full_ms_params, step_param, NULL,
+                            &best_mv.as_fullmv, &best_mv_stats, NULL);
 
   if (scaled_ref_frame) {
     // Swap back the original buffers for subpel motion search for the 0th slot.
@@ -1033,7 +1061,8 @@ static inline void do_masked_motion_search_indexed(
                                              mask_stride, rate_mv, which);
   } else if (which == 2) {
     const int joint_me_num_refine_iter =
-        cpi->sf.inter_sf.enable_fast_compound_mode_search == 2
+        (cpi->sf.inter_sf.enable_fast_compound_mode_search == 2 ||
+         cpi->sf.inter_sf.prune_joint_me_refine_iter >= 2)
             ? REDUCED_JOINT_ME_REFINE_ITER
             : NUM_JOINT_ME_REFINE_ITER;
     av1_joint_motion_search(cpi, x, bsize, tmp_mv, mask, mask_stride, rate_mv,

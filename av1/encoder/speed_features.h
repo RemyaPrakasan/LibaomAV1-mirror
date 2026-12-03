@@ -1069,6 +1069,18 @@ typedef struct MV_SPEED_FEATURES {
   // Enable/disable extensive joint motion search.
   int disable_extensive_joint_motion_search;
 
+  // Use tighter full-pixel search method and range in inter-inter compound
+  // motion search (MODE_EVAL) for extended NEWMV and NEW_NEWMV modes.
+  // 0: Disabled (use default search method with step_param = 5 for extended
+  //    NEWMV and SEARCH_RANGE_8P = 8 for joint refining search).
+  // 1: Use DIAMOND (if default is NSTEP/NSTEP_8PT) with step_param = 7
+  //    (radius 8..1, +/-15 px) in av1_compound_single_motion_search(), and cap
+  //    av1_refining_search_8p to 2 steps on joint ME iterations ite >= 2.
+  // 2: Same as 1, with step_param = 8 (radius 4..1, +/-7 px) in
+  //    av1_compound_single_motion_search(), and cap av1_refining_search_8p to
+  //    4 steps on ite < 2 and 2 steps on ite >= 2.
+  int fast_compound_fullpel_search;
+
   // Enable second best mv check in joint mv search.
   // 0: allow second MV (use rd cost as the metric)
   // 1: use var as the metric
@@ -1317,6 +1329,16 @@ typedef struct INTER_MODE_SPEED_FEATURES {
   // type modes.
   // 3: MV Refinement is disabled.
   int enable_fast_compound_mode_search;
+
+  // Prune refinement iterations in av1_joint_motion_search() (MODE_EVAL) for
+  // NEW_NEWMV compound mode.
+  // 0: Disabled (run up to NUM_JOINT_ME_REFINE_ITER = 2 full iterations).
+  // 1: Early-terminate joint motion search once MVs converge: stop after
+  //    iteration 1 when ref-0 shifted <= 1/2 pel and ref-1 shifted <= 1/4 pel,
+  //    or after iteration 2 when ref-0 shifted <= 1/4 pel.
+  // 2: Cap joint motion search to REDUCED_JOINT_ME_REFINE_ITER (1 full
+  //    iteration: ref 0 then ref 1).
+  int prune_joint_me_refine_iter;
 
   // Reuse masked compound type search results
   int reuse_mask_search_results;

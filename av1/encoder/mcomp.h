@@ -247,6 +247,10 @@ unsigned int av1_int_pro_motion_estimation(
     int me_search_size_col, int me_search_size_row, int is_var_part,
     int use_larger_search);
 
+int av1_refining_search_8p_with_range(
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const FULLPEL_MV start_mv,
+    FULLPEL_MV *best_mv, int max_steps);
+
 int av1_refining_search_8p_c(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
                              const FULLPEL_MV start_mv, FULLPEL_MV *best_mv);
 

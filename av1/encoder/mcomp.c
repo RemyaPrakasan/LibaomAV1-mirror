@@ -1740,8 +1740,9 @@ static int full_pixel_exhaustive(const FULLPEL_MV start_mv,
 
 // This function is called when we do joint motion search in comp_inter_inter
 // mode, or when searching for one component of an ext-inter compound mode.
-int av1_refining_search_8p_c(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
-                             const FULLPEL_MV start_mv, FULLPEL_MV *best_mv) {
+int av1_refining_search_8p_with_range(
+    const FULLPEL_MOTION_SEARCH_PARAMS *ms_params, const FULLPEL_MV start_mv,
+    FULLPEL_MV *best_mv, int max_steps) {
   static const search_neighbors neighbors[8] = {
     { { -1, 0 }, -1 * SEARCH_GRID_STRIDE_8P + 0 },
     { { 0, -1 }, 0 * SEARCH_GRID_STRIDE_8P - 1 },
@@ -1774,7 +1775,8 @@ int av1_refining_search_8p_c(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
 
   do_refine_search_grid[grid_coord] = 1;
 
-  for (int i = 0; i < SEARCH_RANGE_8P; ++i) {
+  const int num_steps = AOMMIN(max_steps, SEARCH_RANGE_8P);
+  for (int i = 0; i < num_steps; ++i) {
     int best_site = -1;
     const uint8_t *const best_buf = get_buf_from_fullmv(ref, best_mv);
     const int in_range = (best_mv->row > mv_limits->row_min) &
@@ -1817,6 +1819,12 @@ int av1_refining_search_8p_c(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
     }
   }
   return best_sad;
+}
+
+int av1_refining_search_8p_c(const FULLPEL_MOTION_SEARCH_PARAMS *ms_params,
+                             const FULLPEL_MV start_mv, FULLPEL_MV *best_mv) {
+  return av1_refining_search_8p_with_range(ms_params, start_mv, best_mv,
+                                           SEARCH_RANGE_8P);
 }
 
 int av1_full_pixel_search(const FULLPEL_MV start_mv,
