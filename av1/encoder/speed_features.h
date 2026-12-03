@@ -1075,6 +1075,10 @@ typedef struct MV_SPEED_FEATURES {
   // 2: disable second MV
   int disable_second_mv;
 
+  // Maximum number of refinement iterations in av1_joint_motion_search().
+  // Each iteration refines both reference MVs once (ref 0 then ref 1).
+  int joint_me_num_refine_iter;
+
   // Skips full pixel search based on closeness of start mv and ref mv
   // of previous search.
   // 0: Disabled
@@ -1307,15 +1311,15 @@ typedef struct INTER_MODE_SPEED_FEATURES {
   // is disabled for speeds >= 2 using the sf 'use_dist_wtd_comp_flag') and
   // COMPOUND_DIFFWTD based on the availability. Levels 0 to 3 indicate
   // increasing order of aggressiveness to disable MV refinement.
-  // 0: MV Refinement is enabled and for NEW_NEWMV mode used two iterations of
-  // refinement in av1_joint_motion_search().
+  // 0: MV Refinement is enabled for COMPOUND_AVERAGE, COMPOUND_DISTWTD, and
+  // COMPOUND_DIFFWTD.
   // 1: MV Refinement is disabled for COMPOUND_DIFFWTD and enabled for
   // COMPOUND_AVERAGE & COMPOUND_DISTWTD.
   // 2: MV Refinement is enabled for COMPOUND_AVERAGE & COMPOUND_DISTWTD for
-  // NEW_NEWMV mode with one iteration of refinement in
-  // av1_joint_motion_search() and MV Refinement is disabled for other compound
-  // type modes.
+  // NEW_NEWMV mode and disabled for other compound modes.
   // 3: MV Refinement is disabled.
+  // Note: The number of iterations in av1_joint_motion_search() is controlled
+  // separately by mv_sf.joint_me_num_refine_iter.
   int enable_fast_compound_mode_search;
 
   // Reuse masked compound type search results

@@ -1032,13 +1032,9 @@ static inline void do_masked_motion_search_indexed(
     compound_single_motion_search_interinter(cpi, x, bsize, tmp_mv, mask,
                                              mask_stride, rate_mv, which);
   } else if (which == 2) {
-    const int joint_me_num_refine_iter =
-        cpi->sf.inter_sf.enable_fast_compound_mode_search == 2
-            ? REDUCED_JOINT_ME_REFINE_ITER
-            : NUM_JOINT_ME_REFINE_ITER;
     av1_joint_motion_search(cpi, x, bsize, tmp_mv, mask, mask_stride, rate_mv,
                             !cpi->sf.mv_sf.disable_second_mv,
-                            joint_me_num_refine_iter,
+                            cpi->sf.mv_sf.joint_me_num_refine_iter,
                             /*use_subpel_mv_cost_none=*/false);
   }
 }
