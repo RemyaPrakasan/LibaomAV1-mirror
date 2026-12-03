@@ -1454,6 +1454,14 @@ static void set_good_speed_features_framesize_independent(
       set_subpel_search_methods(sf->mv_sf.subpel_search_method,
                                 SUBPEL_TREE_PRUNED);
       sf->mv_sf.reduce_search_range_using_tpl = 2;
+      sf->inter_sf.txfm_rd_gate_level[TX_SEARCH_COMP_TYPE_MODE] = 2;
+      sf->inter_sf.reuse_compound_type_decision = 1;
+      if (get_mode_q_level(cpi) <= 128) {
+        sf->inter_sf.prune_comp_search_by_single_result = 2;
+        sf->inter_sf.skip_ext_comp_nearmv_mode = 1;
+        sf->inter_sf.prune_ext_comp_using_neighbors = 2;
+        sf->inter_sf.txfm_rd_gate_level[TX_SEARCH_COMP_TYPE_MODE] = 3;
+      }
       if (get_mode_q_level(cpi) <= 96) {
         sf->mv_sf.warp_search_method = WARP_SEARCH_DIAMOND;
       }
