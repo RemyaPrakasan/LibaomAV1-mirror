@@ -1396,7 +1396,7 @@ static void set_good_speed_features_framesize_independent(
     sf->mv_sf.simple_motion_subpel_force_stop = QUARTER_PEL;
     sf->mv_sf.subpel_iters_per_step = 1;
     sf->mv_sf.reduce_search_range = 1;
-    sf->mv_sf.joint_me_num_refine_iter = 1;
+    sf->mv_sf.joint_me_early_exit_thresh_pct = 5;
     if (cm->current_frame.pyramid_level > 3) {
       sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_SINGLE] = SUBPEL_TREE_PRUNED;
     }
@@ -1732,6 +1732,7 @@ static void set_good_speed_features_framesize_independent(
         allow_screen_content_tools ? 1 : 2;
 
     sf->mv_sf.warp_search_method = WARP_SEARCH_DIAMOND;
+    sf->mv_sf.joint_me_num_refine_iter = 1;
 
     sf->inter_sf.prune_inter_modes_if_skippable = 1;
     sf->inter_sf.retain_last2_in_partial_high_motion = 0;
@@ -2711,6 +2712,7 @@ static inline void init_mv_sf(MV_SPEED_FEATURES *mv_sf) {
   mv_sf->disable_extensive_joint_motion_search = 0;
   mv_sf->disable_second_mv = 0;
   mv_sf->joint_me_num_refine_iter = 2;
+  mv_sf->joint_me_early_exit_thresh_pct = 0;
   mv_sf->skip_fullpel_search_using_startmv_refmv = 0;
   mv_sf->warp_search_method = WARP_SEARCH_SQUARE;
   mv_sf->warp_search_iters = 8;

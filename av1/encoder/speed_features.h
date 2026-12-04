@@ -1079,6 +1079,13 @@ typedef struct MV_SPEED_FEATURES {
   // Each iteration refines both reference MVs once (ref 0 then ref 1).
   int joint_me_num_refine_iter;
 
+  // Early-exit threshold (percentage, 0-100) for iteration >= 2 in
+  // av1_joint_motion_search(). When > 0, skip refinement step ite >= 2 if the
+  // previous half-iteration reduced compound distortion by less than this
+  // percentage and the current reference did not hit the 3-pel refining-search
+  // boundary in its previous search. 0 disables early exit.
+  int joint_me_early_exit_thresh_pct;
+
   // Skips full pixel search based on closeness of start mv and ref mv
   // of previous search.
   // 0: Disabled

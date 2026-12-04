@@ -634,6 +634,11 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
   // Do joint motion search in compound mode to get more accurate mv.
   struct buf_2d backup_yv12[2][MAX_MB_PLANE];
   int last_besterr[2] = { INT_MAX, INT_MAX };
+  int last_dist[2] = { INT_MAX, INT_MAX };
+  int_mv prev_mv[2] = { cur_mv[0], cur_mv[1] };
+  const int early_exit_thresh_pct =
+      use_subpel_mv_cost_none ? 0
+                              : cpi->sf.mv_sf.joint_me_early_exit_thresh_pct;
   const YV12_BUFFER_CONFIG *const scaled_ref_frame[2] = {
     av1_get_scaled_ref_frame(cpi, refs[0]),
     av1_get_scaled_ref_frame(cpi, refs[1])
@@ -649,6 +654,7 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
   // and break out of the search loop if it couldn't find a better mv.
   for (ite = 0; ite < (2 * joint_me_num_refine_iter); ite++) {
     int bestsme = INT_MAX;
+    int best_dis = INT_MAX;
     int id = ite % 2;  // Even iterations search in the first reference frame,
                        // odd iterations search in the second. The predictor
                        // found for the 'other' reference frame is factored in.
@@ -664,6 +670,19 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
         if (cur_int_mv.as_int == init_int_mv.as_int) {
           break;
         }
+      }
+    }
+    if (ite >= 2 && early_exit_thresh_pct > 0 && last_dist[0] >= 0 &&
+        last_dist[1] >= 0 && last_dist[0] != INT_MAX &&
+        last_dist[1] != INT_MAX) {
+      const FULLPEL_MV cur_fmv = get_fullmv_from_mv(&cur_mv[id].as_mv);
+      const FULLPEL_MV prev_fmv = get_fullmv_from_mv(&prev_mv[id].as_mv);
+      const int fullpel_shift_r = abs(cur_fmv.row - prev_fmv.row);
+      const int fullpel_shift_c = abs(cur_fmv.col - prev_fmv.col);
+      if (fullpel_shift_r < 3 && fullpel_shift_c < 3 &&
+          (int64_t)last_dist[!id] * 100 >=
+              (int64_t)last_dist[id] * (100 - early_exit_thresh_pct)) {
+        break;
       }
     }
     const FULLPEL_MV start_fullmv = get_fullmv_from_mv(&cur_mv[id].as_mv);
@@ -788,19 +807,23 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
           cpi->mv_search_params.find_fractional_mv_step[SUBPEL_SEARCH_COMPOUND](
               xd, cm, &ms_params, start_mv, NULL, &best_mv.as_mv, &dis, &sse,
               NULL);
+      best_dis = dis;
 
       if (try_second) {
         MV this_best_mv;
         MV subpel_start_mv = get_mv_from_fullmv(&second_best_mv.as_fullmv);
         if (av1_is_subpelmv_in_range(&ms_params.mv_limits, subpel_start_mv)) {
+          int second_dis;
+          unsigned int second_sse;
           const int thissme =
               cpi->mv_search_params
                   .find_fractional_mv_step[SUBPEL_SEARCH_COMPOUND](
                       xd, cm, &ms_params, subpel_start_mv, NULL, &this_best_mv,
-                      &dis, &sse, NULL);
+                      &second_dis, &second_sse, NULL);
           if (thissme < bestsme) {
             best_mv.as_mv = this_best_mv;
             bestsme = thissme;
+            best_dis = second_dis;
           }
         }
       }
@@ -812,8 +835,10 @@ int av1_joint_motion_search(const AV1_COMP *cpi, MACROBLOCK *x,
       xd->block_ref_scale_factors[0] = orig_sf;
     }
     if (bestsme < last_besterr[id]) {
+      prev_mv[id] = cur_mv[id];
       cur_mv[id] = best_mv;
       last_besterr[id] = bestsme;
+      last_dist[id] = best_dis;
     } else {
       break;
     }
