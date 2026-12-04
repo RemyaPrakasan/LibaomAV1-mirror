@@ -5946,76 +5946,261 @@ static inline void search_intra_modes_in_interframe(
 
   mbmi->skip_txfm = 0;
 
-  for (int mode_idx = 0; mode_idx < LUMA_MODE_COUNT; ++mode_idx) {
+  if (sf->intra_sf.two_pass_intra_y_search_in_inter) {
     if ((sf->intra_sf.skip_intra_in_interframe ||
          sf->intra_sf.ml_skip_intra_in_inter) &&
-        search_state->intra_search_state.skip_intra_modes)
-      break;
-    set_y_mode_and_delta_angle(
-        mode_idx, mbmi, sf->intra_sf.prune_luma_odd_delta_angles_in_intra);
-    assert(mbmi->mode < INTRA_MODE_END);
+        intra_search_state->skip_intra_modes) {
+      return;
+    }
 
-    // Use intra_y_mode_mask speed feature to skip intra mode evaluation.
-    if (sf_args->mode_skip_mask->pred_modes[INTRA_FRAME] & (1 << mbmi->mode))
-      continue;
+    typedef struct {
+      PREDICTION_MODE mode;
+      int8_t angle_delta;
+      int64_t model_rd;
+    } IntraYModeCand;
 
-    const THR_MODES mode_enum =
-        get_prediction_mode_idx(mbmi->mode, INTRA_FRAME, NONE_FRAME);
-    if ((!intra_mode_cfg->enable_smooth_intra ||
-         cpi->sf.intra_sf.disable_smooth_intra) &&
-        (mbmi->mode == SMOOTH_PRED || mbmi->mode == SMOOTH_H_PRED ||
-         mbmi->mode == SMOOTH_V_PRED))
-      continue;
-    if (!intra_mode_cfg->enable_paeth_intra && mbmi->mode == PAETH_PRED)
-      continue;
-    if (av1_is_directional_mode(mbmi->mode) &&
-        !(av1_use_angle_delta(bsize) && intra_mode_cfg->enable_angle_delta) &&
-        mbmi->angle_delta[PLANE_TYPE_Y] != 0)
-      continue;
-    const PREDICTION_MODE this_mode = mbmi->mode;
+    IntraYModeCand top_cands[TOP_INTRA_MODEL_COUNT + 1];
+    int num_cands = 0;
+    const int max_cands = sf->intra_sf.top_intra_model_count_allowed;
+    assert(max_cands > 0 && max_cands <= TOP_INTRA_MODEL_COUNT);
+    int64_t dc_model_rd = INT64_MAX;
+    int has_dc = 0;
 
-    assert(av1_mode_defs[mode_enum].ref_frame[0] == INTRA_FRAME);
-    assert(av1_mode_defs[mode_enum].ref_frame[1] == NONE_FRAME);
-    init_mbmi(mbmi, this_mode, av1_mode_defs[mode_enum].ref_frame, cm);
-    x->txfm_search_info.skip_txfm = 0;
+    const int use_angle_delta =
+        av1_use_angle_delta(bsize) && intra_mode_cfg->enable_angle_delta;
+    const int max_mode_idx = use_angle_delta ? LUMA_MODE_COUNT : INTRA_MODE_END;
 
-    if (this_mode != DC_PRED) {
-      // Only search the oblique modes if the best so far is
-      // one of the neighboring directional modes
-      if ((sf->rt_sf.mode_search_skip_flags & FLAG_SKIP_INTRA_BESTINTER) &&
-          (this_mode >= D45_PRED && this_mode <= PAETH_PRED)) {
-        if (search_state->best_mode_index != THR_INVALID &&
-            search_state->best_mbmode.ref_frame[0] > INTRA_FRAME)
-          continue;
+    // Pass 1: Screen surviving luma intra modes with Hadamard model RD and keep
+    // the final top-K candidates in ascending model RD order.
+    for (int mode_idx = 0; mode_idx < max_mode_idx; ++mode_idx) {
+      if ((sf->intra_sf.skip_intra_in_interframe ||
+           sf->intra_sf.ml_skip_intra_in_inter) &&
+          intra_search_state->skip_intra_modes) {
+        break;
       }
-      if (sf->rt_sf.mode_search_skip_flags & FLAG_SKIP_INTRA_DIRMISMATCH) {
-        if (conditional_skipintra(
-                this_mode, search_state->intra_search_state.best_intra_mode))
-          continue;
+      set_y_mode_and_delta_angle(
+          mode_idx, mbmi, sf->intra_sf.prune_luma_odd_delta_angles_in_intra);
+      assert(mbmi->mode < INTRA_MODE_END);
+
+      if (sf_args->mode_skip_mask->pred_modes[INTRA_FRAME] & (1 << mbmi->mode))
+        continue;
+
+      const THR_MODES mode_enum =
+          get_prediction_mode_idx(mbmi->mode, INTRA_FRAME, NONE_FRAME);
+      if ((!intra_mode_cfg->enable_smooth_intra ||
+           cpi->sf.intra_sf.disable_smooth_intra) &&
+          (mbmi->mode == SMOOTH_PRED || mbmi->mode == SMOOTH_H_PRED ||
+           mbmi->mode == SMOOTH_V_PRED))
+        continue;
+      if (!intra_mode_cfg->enable_paeth_intra && mbmi->mode == PAETH_PRED)
+        continue;
+      const PREDICTION_MODE this_mode = mbmi->mode;
+
+      assert(av1_mode_defs[mode_enum].ref_frame[0] == INTRA_FRAME);
+      assert(av1_mode_defs[mode_enum].ref_frame[1] == NONE_FRAME);
+      init_mbmi(mbmi, this_mode, av1_mode_defs[mode_enum].ref_frame, cm);
+      x->txfm_search_info.skip_txfm = 0;
+
+      if (this_mode != DC_PRED) {
+        if ((sf->rt_sf.mode_search_skip_flags & FLAG_SKIP_INTRA_BESTINTER) &&
+            (this_mode >= D45_PRED && this_mode <= PAETH_PRED)) {
+          if (search_state->best_mode_index != THR_INVALID &&
+              search_state->best_mbmode.ref_frame[0] > INTRA_FRAME)
+            continue;
+        }
+        if (sf->rt_sf.mode_search_skip_flags & FLAG_SKIP_INTRA_DIRMISMATCH) {
+          if (conditional_skipintra(
+                  this_mode, search_state->intra_search_state.best_intra_mode))
+            continue;
+        }
+      }
+
+      int64_t this_model_rd = INT64_MAX;
+      if (!av1_screen_intra_y_mode(intra_search_state, cpi, x, bsize,
+                                   intra_ref_frame_cost, search_state->best_rd,
+                                   &this_model_rd)) {
+        continue;
+      }
+
+      if (this_mode == DC_PRED) {
+        has_dc = 1;
+        dc_model_rd = this_model_rd;
+      }
+
+      if (num_cands < max_cands ||
+          this_model_rd < top_cands[num_cands - 1].model_rd) {
+        int insert_idx = num_cands < max_cands ? num_cands : max_cands - 1;
+        while (insert_idx > 0 &&
+               this_model_rd < top_cands[insert_idx - 1].model_rd) {
+          top_cands[insert_idx] = top_cands[insert_idx - 1];
+          --insert_idx;
+        }
+        top_cands[insert_idx].mode = this_mode;
+        top_cands[insert_idx].angle_delta = mbmi->angle_delta[PLANE_TYPE_Y];
+        top_cands[insert_idx].model_rd = this_model_rd;
+        if (num_cands < max_cands) ++num_cands;
       }
     }
 
-    RD_STATS intra_rd_stats_y;
-    int mode_cost_y;
-    int64_t intra_rd_y = INT64_MAX;
-    const int is_luma_result_valid = av1_handle_intra_y_mode(
-        intra_search_state, cpi, x, bsize, intra_ref_frame_cost, ctx,
-        &intra_rd_stats_y, search_state->best_rd, &mode_cost_y, &intra_rd_y,
-        &best_model_rd, top_intra_model_rd);
+    if (num_cands == 0) return;
 
-    if (intra_rd_y < INT64_MAX) {
-      adjust_cost(cpi, x, &intra_rd_y, /*is_inter_pred=*/false);
+    best_model_rd = top_cands[0].model_rd;
+    if (has_dc) {
+      int dc_in_top = 0;
+      for (int c = 0; c < num_cands; ++c) {
+        if (top_cands[c].mode == DC_PRED) {
+          dc_in_top = 1;
+          break;
+        }
+      }
+      if (!dc_in_top && best_model_rd != INT64_MAX &&
+          dc_model_rd <= best_model_rd + (best_model_rd >> 1)) {
+        top_cands[num_cands].mode = DC_PRED;
+        top_cands[num_cands].angle_delta = 0;
+        top_cands[num_cands].model_rd = dc_model_rd;
+        ++num_cands;
+      }
     }
 
-    if (is_luma_result_valid && intra_rd_y < yrd_threshold) {
-      is_best_y_mode_intra = 1;
-      if (intra_rd_y < best_rd_y) {
-        best_intra_rd_stats_y = intra_rd_stats_y;
-        best_mode_cost_y = mode_cost_y;
-        best_rd_y = intra_rd_y;
-        best_mbmi = *mbmi;
-        best_mode_enum = mode_enum;
-        av1_copy_array(best_tx_type_map, xd->tx_type_map, num_4x4);
+    // Pass 2: Evaluate full transform RD only on the final top-K candidates in
+    // ascending model RD order (best Hadamard candidate first).
+    const int pass1_skip_intra_modes = intra_search_state->skip_intra_modes;
+    intra_search_state->skip_intra_modes = 0;
+    const int64_t best_rd_thresh = search_state->best_rd;
+    const int64_t early_exit_thresh =
+        (best_rd_thresh < (INT64_MAX / 2))
+            ? (best_rd_thresh + (best_rd_thresh >> 2))
+            : best_rd_thresh;
+
+    for (int c = 0; c < num_cands; ++c) {
+      if (c > 0 && best_model_rd != INT64_MAX &&
+          top_cands[c].model_rd != INT64_MAX &&
+          top_cands[c].model_rd > best_model_rd + (best_model_rd >> 1)) {
+        continue;
+      }
+
+      const PREDICTION_MODE this_mode = top_cands[c].mode;
+      const THR_MODES mode_enum =
+          get_prediction_mode_idx(this_mode, INTRA_FRAME, NONE_FRAME);
+      init_mbmi(mbmi, this_mode, av1_mode_defs[mode_enum].ref_frame, cm);
+      mbmi->angle_delta[PLANE_TYPE_Y] = top_cands[c].angle_delta;
+      x->txfm_search_info.skip_txfm = 0;
+
+      RD_STATS intra_rd_stats_y;
+      int mode_cost_y;
+      int64_t intra_rd_y = INT64_MAX;
+      const int64_t eval_txfm_rd =
+          (c == 0) ? early_exit_thresh : best_rd_thresh;
+      const int is_luma_result_valid = av1_eval_intra_y_mode_rd(
+          intra_search_state, cpi, x, bsize, intra_ref_frame_cost, ctx,
+          &intra_rd_stats_y, best_rd_thresh, eval_txfm_rd, &mode_cost_y,
+          &intra_rd_y);
+
+      if (!is_luma_result_valid) {
+        // If even the best Hadamard candidate exceeds best_rd by more than 25%,
+        // skip the remaining candidates.
+        if (c == 0 && best_rd_thresh < (INT64_MAX / 2)) {
+          intra_search_state->skip_intra_modes = 1;
+          break;
+        }
+        if ((sf->intra_sf.skip_intra_in_interframe ||
+             sf->intra_sf.ml_skip_intra_in_inter) &&
+            intra_search_state->skip_intra_modes) {
+          break;
+        }
+        continue;
+      }
+
+      if (intra_rd_y < INT64_MAX) {
+        adjust_cost(cpi, x, &intra_rd_y, /*is_inter_pred=*/false);
+      }
+
+      if (intra_rd_y < yrd_threshold &&
+          (best_rd_thresh == INT64_MAX || intra_rd_y <= best_rd_thresh)) {
+        is_best_y_mode_intra = 1;
+        if (intra_rd_y < best_rd_y) {
+          best_intra_rd_stats_y = intra_rd_stats_y;
+          best_mode_cost_y = mode_cost_y;
+          best_rd_y = intra_rd_y;
+          best_mbmi = *mbmi;
+          best_mode_enum = mode_enum;
+          av1_copy_array(best_tx_type_map, xd->tx_type_map, num_4x4);
+        }
+      }
+    }
+    intra_search_state->skip_intra_modes |= pass1_skip_intra_modes;
+  } else {
+    for (int mode_idx = 0; mode_idx < LUMA_MODE_COUNT; ++mode_idx) {
+      if ((sf->intra_sf.skip_intra_in_interframe ||
+           sf->intra_sf.ml_skip_intra_in_inter) &&
+          search_state->intra_search_state.skip_intra_modes)
+        break;
+      set_y_mode_and_delta_angle(
+          mode_idx, mbmi, sf->intra_sf.prune_luma_odd_delta_angles_in_intra);
+      assert(mbmi->mode < INTRA_MODE_END);
+
+      // Use intra_y_mode_mask speed feature to skip intra mode evaluation.
+      if (sf_args->mode_skip_mask->pred_modes[INTRA_FRAME] & (1 << mbmi->mode))
+        continue;
+
+      const THR_MODES mode_enum =
+          get_prediction_mode_idx(mbmi->mode, INTRA_FRAME, NONE_FRAME);
+      if ((!intra_mode_cfg->enable_smooth_intra ||
+           cpi->sf.intra_sf.disable_smooth_intra) &&
+          (mbmi->mode == SMOOTH_PRED || mbmi->mode == SMOOTH_H_PRED ||
+           mbmi->mode == SMOOTH_V_PRED))
+        continue;
+      if (!intra_mode_cfg->enable_paeth_intra && mbmi->mode == PAETH_PRED)
+        continue;
+      if (av1_is_directional_mode(mbmi->mode) &&
+          !(av1_use_angle_delta(bsize) && intra_mode_cfg->enable_angle_delta) &&
+          mbmi->angle_delta[PLANE_TYPE_Y] != 0)
+        continue;
+      const PREDICTION_MODE this_mode = mbmi->mode;
+
+      assert(av1_mode_defs[mode_enum].ref_frame[0] == INTRA_FRAME);
+      assert(av1_mode_defs[mode_enum].ref_frame[1] == NONE_FRAME);
+      init_mbmi(mbmi, this_mode, av1_mode_defs[mode_enum].ref_frame, cm);
+      x->txfm_search_info.skip_txfm = 0;
+
+      if (this_mode != DC_PRED) {
+        // Only search the oblique modes if the best so far is
+        // one of the neighboring directional modes
+        if ((sf->rt_sf.mode_search_skip_flags & FLAG_SKIP_INTRA_BESTINTER) &&
+            (this_mode >= D45_PRED && this_mode <= PAETH_PRED)) {
+          if (search_state->best_mode_index != THR_INVALID &&
+              search_state->best_mbmode.ref_frame[0] > INTRA_FRAME)
+            continue;
+        }
+        if (sf->rt_sf.mode_search_skip_flags & FLAG_SKIP_INTRA_DIRMISMATCH) {
+          if (conditional_skipintra(
+                  this_mode, search_state->intra_search_state.best_intra_mode))
+            continue;
+        }
+      }
+
+      RD_STATS intra_rd_stats_y;
+      int mode_cost_y;
+      int64_t intra_rd_y = INT64_MAX;
+      const int is_luma_result_valid = av1_handle_intra_y_mode(
+          intra_search_state, cpi, x, bsize, intra_ref_frame_cost, ctx,
+          &intra_rd_stats_y, search_state->best_rd, &mode_cost_y, &intra_rd_y,
+          &best_model_rd, top_intra_model_rd);
+
+      if (intra_rd_y < INT64_MAX) {
+        adjust_cost(cpi, x, &intra_rd_y, /*is_inter_pred=*/false);
+      }
+
+      if (is_luma_result_valid && intra_rd_y < yrd_threshold) {
+        is_best_y_mode_intra = 1;
+        if (intra_rd_y < best_rd_y) {
+          best_intra_rd_stats_y = intra_rd_stats_y;
+          best_mode_cost_y = mode_cost_y;
+          best_rd_y = intra_rd_y;
+          best_mbmi = *mbmi;
+          best_mode_enum = mode_enum;
+          av1_copy_array(best_tx_type_map, xd->tx_type_map, num_4x4);
+        }
       }
     }
   }
