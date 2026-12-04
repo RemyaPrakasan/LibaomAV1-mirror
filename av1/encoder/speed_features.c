@@ -1460,6 +1460,11 @@ static void set_good_speed_features_framesize_independent(
     }
     sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TF] = SUBPEL_TREE;
     sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TPL] = SUBPEL_TREE;
+    sf->intra_sf.two_pass_intra_y_search_in_inter = 1;
+    if (!frame_is_intra_only(&cpi->common)) {
+      sf->tx_sf.use_rd_based_breakout_for_intra_tx_search = true;
+      sf->tx_sf.tx_type_search.fast_intra_tx_type_search = 1;
+    }
   }
 
   if (speed >= 3) {
@@ -2815,6 +2820,7 @@ static inline void init_intra_sf(INTRA_MODE_SPEED_FEATURES *intra_sf) {
   intra_sf->early_term_chroma_palette_size_search = 0;
   intra_sf->skip_filter_intra_in_inter_frames = 0;
   intra_sf->prune_luma_odd_delta_angles_in_intra = 0;
+  intra_sf->two_pass_intra_y_search_in_inter = 0;
 }
 
 static inline void init_tx_sf(TX_SPEED_FEATURES *tx_sf) {
