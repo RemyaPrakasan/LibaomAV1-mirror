@@ -5556,7 +5556,11 @@ static AOM_FORCE_INLINE int skip_inter_mode(AV1_COMP *cpi, MACROBLOCK *x,
   // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes
   if (sf->inter_sf.skip_ext_comp_nearmv_mode &&
       (this_mode == NEW_NEARMV || this_mode == NEAR_NEWMV)) {
-    return 1;
+    if (sf->inter_sf.skip_ext_comp_nearmv_mode >= 2) return 1;
+    const int near_dir = (this_mode == NEW_NEARMV) ? 1 : 0;
+    if (args->search_state->best_single_mode[ref_frames[near_dir]] != NEARMV) {
+      return 1;
+    }
   }
 
   if (sf->inter_sf.prune_ext_comp_using_neighbors && comp_pred) {
@@ -6559,7 +6563,8 @@ void av1_rd_pick_inter_mode(struct AV1_COMP *cpi, struct TileDataEnc *tile_data,
         collect_single_states(x, &search_state, mbmi);
       }
 
-      if (sf->inter_sf.prune_comp_using_best_single_mode_ref > 0 &&
+      if ((sf->inter_sf.prune_comp_using_best_single_mode_ref > 0 ||
+           sf->inter_sf.skip_ext_comp_nearmv_mode == 1) &&
           is_inter_singleref_mode(this_mode))
         update_best_single_mode(&search_state, this_mode, ref_frame, this_rd);
     }

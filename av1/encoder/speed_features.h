@@ -1222,7 +1222,10 @@ typedef struct INTER_MODE_SPEED_FEATURES {
   // 3 : prune ext compound modes unconditionally (highest aggressiveness)
   int prune_ext_comp_using_neighbors;
 
-  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes
+  // Skip NEW_NEARMV and NEAR_NEWMV extended compound modes.
+  // 0 : No pruning.
+  // 1 : Skip unless best single-ref mode for the NEAR reference is NEARMV.
+  // 2 : Skip unconditionally.
   int skip_ext_comp_nearmv_mode;
 
   // Skip extended compound mode when ref frame corresponding to NEWMV does not
