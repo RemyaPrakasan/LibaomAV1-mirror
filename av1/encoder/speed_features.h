@@ -1551,6 +1551,20 @@ typedef struct INTRA_MODE_SPEED_FEATURES {
   // Skips the evaluation of filter intra modes in inter frames if rd evaluation
   // of luma intra dc mode results in invalid rd stats.
   int skip_filter_intra_in_inter_frames;
+
+  // Two-pass Hadamard screening for luma intra mode search in inter frames.
+  // 0: Off (existing single-pass online top-K pruning).
+  // 1: Two-pass screening + Pass-1 base-angle pruning (1.375x) + safe Pass-2
+  //    RD bound tightening (c==0 on best_rd, c>=1 on min(best_rd,
+  //    yrd_threshold, best_rd_y)) + screening fast TX/trellis paired with
+  //    winner-mode refinement.
+  int two_pass_intra_y_search_in_inter;
+
+  // Frame-type aggressiveness for two-pass intra Y search in inter frames:
+  // 0: Boosted / reference frames (conservative).
+  // 1: Non-boosted internal frames.
+  // 2: Non-reference leaf frames (LF_UPDATE).
+  int two_pass_intra_y_aggr;
 } INTRA_MODE_SPEED_FEATURES;
 
 typedef struct TX_SPEED_FEATURES {
