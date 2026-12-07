@@ -114,6 +114,17 @@ typedef struct IntraModeSearchState {
  * mode, a prune_mask computed with histogram of gradient is also stored in
  * intra_search_state.
  */
+int av1_screen_intra_y_mode(IntraModeSearchState *intra_search_state,
+                            const AV1_COMP *cpi, MACROBLOCK *x,
+                            BLOCK_SIZE bsize, unsigned int ref_frame_cost,
+                            int64_t best_rd, int64_t *model_rd);
+
+int av1_eval_intra_y_mode_rd(IntraModeSearchState *intra_search_state,
+                             const AV1_COMP *cpi, MACROBLOCK *x,
+                             BLOCK_SIZE bsize, unsigned int ref_frame_cost,
+                             const PICK_MODE_CONTEXT *ctx, RD_STATS *rd_stats_y,
+                             int64_t best_rd, int *mode_cost_y, int64_t *rd_y);
+
 int av1_handle_intra_y_mode(IntraModeSearchState *intra_search_state,
                             const AV1_COMP *cpi, MACROBLOCK *x,
                             BLOCK_SIZE bsize, unsigned int ref_frame_cost,
