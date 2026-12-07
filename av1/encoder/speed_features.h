@@ -1551,6 +1551,15 @@ typedef struct INTRA_MODE_SPEED_FEATURES {
   // Skips the evaluation of filter intra modes in inter frames if rd evaluation
   // of luma intra dc mode results in invalid rd stats.
   int skip_filter_intra_in_inter_frames;
+
+  // Two-pass mode-diverse Hadamard screening for luma intra modes in inter
+  // frames:
+  // 0: Off (existing single-pass online top-K pruning).
+  // 1: Safe ref tier on all block sizes (4->6 expand, 2nd angle_delta,
+  //    DC up to 1.75x/2.0x, no synthetic c==0 rate==INT_MAX early abort).
+  // 2: Leaf fast tier on all block sizes (mode-diverse top-4, no 4->6 expand
+  //    or 2nd angle_delta, DC up to 1.50x, c==0 early abort at 1.25*best_rd).
+  int two_pass_intra_y_search_in_inter;
 } INTRA_MODE_SPEED_FEATURES;
 
 typedef struct TX_SPEED_FEATURES {
