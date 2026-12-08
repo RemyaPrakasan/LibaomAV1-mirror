@@ -1460,6 +1460,10 @@ static void set_good_speed_features_framesize_independent(
     }
     sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TF] = SUBPEL_TREE;
     sf->mv_sf.subpel_search_method[SUBPEL_SEARCH_TPL] = SUBPEL_TREE;
+    const int is_top_pyr =
+        boosted || gf_group->layer_depth[cpi->gf_frame_index] <= 2;
+    sf->intra_sf.two_pass_intra_y_search_in_inter =
+        is_top_pyr ? 0 : (is_lf_frame ? 2 : 1);
   }
 
   if (speed >= 3) {
@@ -2815,6 +2819,7 @@ static inline void init_intra_sf(INTRA_MODE_SPEED_FEATURES *intra_sf) {
   intra_sf->early_term_chroma_palette_size_search = 0;
   intra_sf->skip_filter_intra_in_inter_frames = 0;
   intra_sf->prune_luma_odd_delta_angles_in_intra = 0;
+  intra_sf->two_pass_intra_y_search_in_inter = 0;
 }
 
 static inline void init_tx_sf(TX_SPEED_FEATURES *tx_sf) {
