@@ -5191,11 +5191,19 @@ static AOM_FORCE_INLINE int compound_skip_by_single_states(
   }
 
   for (i = 0; i < 2; ++i) {
-    if (!ref_searched[i] || !ref_mv_match[i]) continue;
-    const int candidates =
-        compound_skip_get_candidates(cpi, search_state, mode_dir[i], mode[i]);
     const MV_REFERENCE_FRAME *ref_order =
         search_state->single_rd_order[mode_dir[i]][mode_offset[i]];
+    if (!ref_searched[i]) {
+      if (cpi->sf.inter_sf.prune_comp_unsearched_single_ref &&
+          !x->use_mb_mode_cache && ref_searched[1 - i] &&
+          ref_order[0] != NONE_FRAME) {
+        return 1;
+      }
+      continue;
+    }
+    if (!ref_mv_match[i]) continue;
+    const int candidates =
+        compound_skip_get_candidates(cpi, search_state, mode_dir[i], mode[i]);
     int match = 0;
     for (j = 0; j < candidates; ++j) {
       if (refs[i] == ref_order[j]) {

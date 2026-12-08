@@ -1203,6 +1203,12 @@ typedef struct INTER_MODE_SPEED_FEATURES {
   // same single inter mode as a group.
   int prune_comp_search_by_single_result;
 
+  // When prune_comp_search_by_single_result is enabled, skip a compound mode
+  // if exactly one component (ref, mode) was skipped during single-ref search
+  // while at least one other reference in the same direction survived into
+  // single_rd_order for that mode (disabled when reusing mb_mode_cache).
+  int prune_comp_unsearched_single_ref;
+
   // Instead of performing a full MV search, do a simple translation first
   // and only perform a full MV search on the motion vectors that performed
   // well.
