@@ -1551,7 +1551,23 @@ typedef struct INTRA_MODE_SPEED_FEATURES {
   // Skips the evaluation of filter intra modes in inter frames if rd evaluation
   // of luma intra dc mode results in invalid rd stats.
   int skip_filter_intra_in_inter_frames;
+
+  // Mode-diverse two-pass Hadamard screening for luma intra modes in inter
+  // frames with full winner refinement (see TWO_PASS_INTRA_Y_* values):
+  // TWO_PASS_INTRA_Y_OFF: Off (existing single-pass online top-K pruning).
+  // TWO_PASS_INTRA_Y_REF: Non-boosted ref frames (top-K distinct modes within
+  //   1.50x raw SATD while inter leads; full refinement across remaining modes
+  //   and winner angle deltas once intra beats inter).
+  // TWO_PASS_INTRA_Y_LEAF: Non-reference leaf frames (same full winner
+  //   refinement plus c==0 early abort at 1.25 * best_rd).
+  int two_pass_intra_y_search_in_inter;
 } INTRA_MODE_SPEED_FEATURES;
+
+enum {
+  TWO_PASS_INTRA_Y_OFF = 0,
+  TWO_PASS_INTRA_Y_REF = 1,
+  TWO_PASS_INTRA_Y_LEAF = 2,
+};
 
 typedef struct TX_SPEED_FEATURES {
   // Init search depth for square and rectangular transform partitions.
