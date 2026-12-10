@@ -1423,7 +1423,11 @@ static void set_good_speed_features_framesize_independent(
 
     sf->intra_sf.intra_pruning_with_hog = 2;
     sf->intra_sf.skip_filter_intra_in_inter_frames = 1;
-    sf->intra_sf.two_pass_intra_y_search_in_inter = !boosted;
+    const int is_lf_frame =
+        gf_group->update_type[cpi->gf_frame_index] == LF_UPDATE;
+    sf->intra_sf.two_pass_intra_y_search_in_inter =
+        boosted ? TWO_PASS_INTRA_Y_OFF
+                : (is_lf_frame ? TWO_PASS_INTRA_Y_LEAF : TWO_PASS_INTRA_Y_REF);
 
     sf->tpl_sf.prune_starting_mv = 1;
     sf->tpl_sf.search_method = DIAMOND;
@@ -2817,7 +2821,7 @@ static inline void init_intra_sf(INTRA_MODE_SPEED_FEATURES *intra_sf) {
   intra_sf->early_term_chroma_palette_size_search = 0;
   intra_sf->skip_filter_intra_in_inter_frames = 0;
   intra_sf->prune_luma_odd_delta_angles_in_intra = 0;
-  intra_sf->two_pass_intra_y_search_in_inter = 0;
+  intra_sf->two_pass_intra_y_search_in_inter = TWO_PASS_INTRA_Y_OFF;
 }
 
 static inline void init_tx_sf(TX_SPEED_FEATURES *tx_sf) {
